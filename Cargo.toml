@@ -13,17 +13,37 @@ rekordlib = { git = "https://github.com/acrilique/rekordlib", rev = "6cae3d5a595
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 unicode-normalization = "0.1"
 chrono = "0.4.44"
-dioxus = { version = "0.7.5", features = ["desktop"] }
-rfd = "0.18"
-tokio = { version = "1", features = ["sync", "rt"] }
+gpui-kit = "0.12.0"
+tokio = { version = "1", features = ["rt"] }
 dirs = "7"
 serde = { version = "1", features = ["derive"] }
 toml = "1.1.2"
 open = "5"
-dioxus-primitives = { git = "https://github.com/DioxusLabs/components", rev = "09d6a913cd1fbcd258b6a5d97bd780b1808b5c0a", version = "0.0.1", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 rayon = "1"
 lofty = "0.25.5"
+
+# Installers are built with `cargo packager --release` (deb, msi, dmg) and `cargo generate-rpm`.
+[package.metadata.packager]
+product-name = "Pino"
+identifier = "com.acrilique.pino"
+publisher = "acrilique"
+copyright = "Copyright 2026 Lluc Simó Margalef"
+category = "Utility"
+icons = ["icons/128x128@2x.png", "icons/icon.ico"]
+
+[package.metadata.packager.macos]
+signing-identity = "Developer ID Application: Lluc Simó Margalef (BJPC4PHT7X)"
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/pino", dest = "/usr/bin/pino", mode = "755" },
+    { source = "packaging/pino.desktop", dest = "/usr/share/applications/pino.desktop", mode = "644" },
+    { source = "icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/pino.png", mode = "644" },
+]
+
+[dev-dependencies]
+gpui-kit = { version = "0.12.0", features = ["test-support"] }
 
 [lints.clippy]
 all = "warn"

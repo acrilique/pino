@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pino
+Comment=Export audio libraries to Pioneer-compatible USB drives
+Exec=pino
+Icon=pino
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+StartupWMClass=com.acrilique.pino

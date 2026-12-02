@@ -24,7 +24,13 @@ jobs:
             - name: Install Linux dependencies
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y build-essential libwebkit2gtk-4.1-dev libayatana-appindicator3-dev curl wget file libxdo-dev libssl-dev librsvg2-dev lld
+                  sudo apt-get install -y build-essential lld libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+            # rekordlib is built from source by its build script.
+            - name: Install Zig
+              uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+              with:
+                  version: 0.17.0
 
             - name: Set up Python
               uses: actions/setup-python@v6

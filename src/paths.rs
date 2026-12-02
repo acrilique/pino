@@ -10,6 +10,11 @@
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
+    // Tests get a directory of their own, so they never touch the user's library or
+    // preferences.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("pino-test-data-{}", std::process::id()));
+    }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("pino")

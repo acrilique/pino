@@ -9,14 +9,12 @@
 
 use crate::paths;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 const PREFS_FILE: &str = "prefs.toml";
 
 // ── Serialized prefs ──────────────────────────────────────────────────────────
-
-pub const DEFAULT_PAGE_SIZE: usize = 100;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Prefs {
@@ -24,16 +22,15 @@ struct Prefs {
     sort_key: String,
     #[serde(rename = "sortOrder", default)]
     sort_order: String,
-    #[serde(rename = "colWidths", default)]
-    col_widths: Vec<f64>,
+    /// Column id → width in pixels.
+    #[serde(rename = "columnWidths", default)]
+    column_widths: BTreeMap<String, f32>,
     #[serde(rename = "destDir", default)]
     dest_dir: String,
     #[serde(rename = "hiddenColumns", default)]
     hidden_columns: Vec<String>,
     #[serde(rename = "columnOrder", default)]
     column_order: Vec<String>,
-    #[serde(rename = "pageSize", default)]
-    page_size: usize,
 }
 
 impl Prefs {
@@ -55,7 +52,7 @@ fn pref_path() -> PathBuf {
 
 // ── Sort preferences ─────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SortKey {
     Title,
     Artist,
@@ -82,29 +79,14 @@ pub enum SortKey {
     Tags,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SortOrder {
     Asc,
     Desc,
 }
 
-impl SortOrder {
-    pub fn toggle(self) -> Self {
-        match self {
-            SortOrder::Asc => SortOrder::Desc,
-            SortOrder::Desc => SortOrder::Asc,
-        }
-    }
-
-    pub fn indicator(self) -> &'static str {
-        match self {
-            SortOrder::Asc => " ▲",
-            SortOrder::Desc => " ▼",
-        }
-    }
-}
-
-pub fn load_sort_prefs() -> (SortKey, SortOrder) {
+/// The saved sort, or `None` when the tracks are shown in library order.
+pub fn load_sort_prefs() -> Option<(SortKey, SortOrder)> {
     let prefs = Prefs::load();
     let key = match prefs.sort_key.as_str() {
         "title" => SortKey::Title,
@@ -132,14 +114,20 @@ pub fn load_sort_prefs() -> (SortKey, SortOrder) {
         _ => SortKey::Artist,
     };
     let order = match prefs.sort_order.as_str() {
+        "none" => return None,
         "desc" => SortOrder::Desc,
         _ => SortOrder::Asc,
     };
-    (key, order)
+    Some((key, order))
 }
 
-pub fn save_sort_prefs(key: SortKey, order: SortOrder) {
+pub fn save_sort_prefs(sort: Option<(SortKey, SortOrder)>) {
     let mut prefs = Prefs::load();
+    let Some((key, order)) = sort else {
+        prefs.sort_order = "none".to_string();
+        prefs.save();
+        return;
+    };
     prefs.sort_key = match key {
         SortKey::Title => "title",
         SortKey::Artist => "artist",
@@ -187,7 +175,7 @@ pub fn save_dest_dir(dir: &str) {
 
 // ── Column visibility ─────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Column {
     Title,
     Artist,
@@ -434,11 +422,23 @@ pub fn save_column_order(order: &[Column]) {
     prefs.save();
 }
 
-// ── Page size ─────────────────────────────────────────────────────────────────
+// ── Column widths ─────────────────────────────────────────────────────────────
 
-pub fn load_page_size() -> usize {
-    let size = Prefs::load().page_size;
-    if size > 0 { size } else { DEFAULT_PAGE_SIZE }
+pub fn load_column_widths() -> HashMap<Column, f32> {
+    Prefs::load()
+        .column_widths
+        .iter()
+        .filter_map(|(id, &width)| Some((Column::from_str(id)?, width)))
+        .collect()
+}
+
+pub fn save_column_widths(widths: &HashMap<Column, f32>) {
+    let mut prefs = Prefs::load();
+    prefs.column_widths = widths
+        .iter()
+        .map(|(col, &width)| (col.as_str().to_string(), width))
+        .collect();
+    prefs.save();
 }
 
 #[cfg(test)]
@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn column_ids_round_trip() {
         for &col in Column::ALL {
-            assert!(Column::from_str(col.as_str()) == Some(col));
+            assert_eq!(Column::from_str(col.as_str()), Some(col));
         }
         assert!(Column::from_str("nope").is_none());
     }

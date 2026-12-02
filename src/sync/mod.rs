@@ -12,13 +12,11 @@ mod device;
 mod import;
 mod pull;
 mod push;
-// Not called until the settings UI exists.
-#[allow(dead_code)]
 pub mod settings;
 
 pub use import::{import_files, import_folder};
-pub use pull::{PullResult, pull_from_remote};
-pub use push::{SyncConfig, SyncResult, sync};
+pub use pull::pull_from_remote;
+pub use push::{SyncConfig, sync};
 
 use crate::format::SupportedFormat;
 use crate::library::Library;

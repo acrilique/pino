@@ -80,7 +80,7 @@ pub struct TrackFileView {
 }
 
 /// Editable field + new value, used for UI → aoide mutations.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrackField {
     Title(String),
     Artist(String),
