@@ -81,12 +81,13 @@ struct ConvertJob<'a> {
 
 /// Synchronize local library to a remote destination (additive-only).
 ///
-/// Runs in five phases:
+/// Runs in six phases:
 /// 1. **Metadata update** — push local metadata changes to tracks already on the remote.
 /// 2. **Converting files** — parallel conversion for tracks without a matching format.
 /// 3. **Copying files** — sequential copy to destination + register in remote DB.
 /// 4. **Analysing tracks** — waveforms for tracks the device export has no analysis for.
-/// 5. **Writing database** — bring the device's Rekordbox export in line with the remote DB.
+/// 5. **Resizing cover art** — device artwork from the covers embedded in the new tracks.
+/// 6. **Writing database** — bring the device's Rekordbox export in line with the remote DB.
 pub fn sync(
     lib: &Library,
     dest_dir: &Path,
@@ -119,6 +120,12 @@ pub fn sync(
         .collect();
 
     let updated = update_remote_metadata(&local_tracks, &remote_lib, &remote_tracks)?;
+    // The device export is written from the remote tracks, so it needs the ones just updated.
+    let remote_tracks = if updated > 0 {
+        remote_lib.all_tracks()?
+    } else {
+        remote_tracks
+    };
 
     if to_sync.is_empty() {
         // Even with no new files, the device export may be behind: edited or removed tracks,
@@ -570,6 +577,21 @@ mod tests {
         let second = sync(&lib, &usb, &config, &|_| {}).unwrap();
         assert_eq!(second.to_string(), "Everything is up to date.");
         assert_eq!(second.warnings, Vec::<String>::new());
+
+        // An edit made between two pushes reaches the export with the push that follows it.
+        let mut edited = lib.all_tracks().unwrap().remove(0);
+        edited.artist = "Someone".to_owned();
+        lib.overwrite_track_fields(&edited.id, &edited).unwrap();
+        let third = sync(&lib, &usb, &config, &|_| {}).unwrap();
+        assert_eq!((third.synced, third.updated), (0, 1));
+        let mut export = rekordlib::Export::open(&usb).unwrap();
+        let artists = export
+            .tracks()
+            .unwrap()
+            .filter(|track| track.as_ref().unwrap().artist == "Someone")
+            .count();
+        assert_eq!(artists, 1);
+        drop(export);
 
         drop(lib);
         std::fs::remove_dir_all(&dir).unwrap();

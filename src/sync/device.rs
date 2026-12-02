@@ -284,14 +284,6 @@ pub(super) fn reconcile_device_db(
         HashMap::new()
     };
 
-    on_progress(SyncProgress {
-        phase: "Writing database",
-        current: 0,
-        total: 1,
-    });
-
-    let today = today();
-    let mut tags = TagIndex::load(&mut export)?;
     let mut artwork = ArtworkStore::new(
         dest_dir,
         &mut manifest.artwork,
@@ -301,6 +293,22 @@ pub(super) fn reconcile_device_db(
             .map(|track| track.artwork_device_path.clone())
             .collect(),
     );
+    let mut covers = import_covers(
+        &wanted,
+        &existing_by_path,
+        &mut artwork,
+        on_progress,
+        warnings,
+    );
+
+    on_progress(SyncProgress {
+        phase: "Writing database",
+        current: 0,
+        total: 1,
+    });
+
+    let today = today();
+    let mut tags = TagIndex::load(&mut export)?;
 
     for (index, track) in wanted.iter().enumerate() {
         let title = &track.tv.title;
@@ -313,13 +321,7 @@ pub(super) fn reconcile_device_db(
             }
             (current.id, false)
         } else {
-            let artwork_path = match artwork.import_cover(&track.audio_file) {
-                Ok(path) => path.unwrap_or_default(),
-                Err(e) => {
-                    warnings.push(format!("No artwork for '{title}': {e}"));
-                    String::new()
-                }
-            };
+            let artwork_path = covers.remove(&index).unwrap_or_default();
             match export.add_track(&track.input(&artwork_path, waveforms, &today)) {
                 Ok(added) => (added.id, added.is_new),
                 Err(e) => {
@@ -345,6 +347,40 @@ pub(super) fn reconcile_device_db(
 
     export.save()?;
     manifest.save(dest_dir)
+}
+
+/// Put the covers of the tracks the export lacks on the device, returning each cover's device
+/// path under its track's index. A track without a usable cover is exported without one.
+fn import_covers(
+    wanted: &[Wanted],
+    existing_by_path: &HashMap<&str, &Track>,
+    artwork: &mut ArtworkStore,
+    on_progress: &(dyn Fn(SyncProgress) + Sync),
+    warnings: &SyncWarnings,
+) -> HashMap<usize, String> {
+    let new_tracks: Vec<(usize, &Wanted)> = wanted
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| !existing_by_path.contains_key(track.device_path.as_str()))
+        .collect();
+    let total = u32::try_from(new_tracks.len()).unwrap_or(u32::MAX);
+
+    let mut covers = HashMap::new();
+    for (done, &(index, track)) in new_tracks.iter().enumerate() {
+        on_progress(SyncProgress {
+            phase: "Resizing cover art",
+            current: u32::try_from(done + 1).unwrap_or(u32::MAX),
+            total,
+        });
+        match artwork.import_cover(&track.audio_file) {
+            Ok(Some(path)) => {
+                covers.insert(index, path);
+            }
+            Ok(None) => {}
+            Err(e) => warnings.push(format!("No artwork for '{}': {e}", track.tv.title)),
+        }
+    }
+    covers
 }
 
 /// Analyse `tracks` in parallel, returning each analysis under its track's index. A track that

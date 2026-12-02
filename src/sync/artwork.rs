@@ -61,6 +61,7 @@ impl<'a> ArtworkStore<'a> {
         let image = image::load_from_memory(&cover)
             .map_err(|e| std::io::Error::other(format!("unreadable cover image: {e}")))?;
         let (id, spec) = self.free_artwork()?;
+        let image = presized(image, &[spec.thumbnail_size, spec.medium_size]);
         let thumbnail = encode_jpeg(&image, spec.thumbnail_size)?;
         let medium = encode_jpeg(&image, spec.medium_size)?;
         for (device_path, bytes) in [
@@ -98,6 +99,34 @@ impl<'a> ArtworkStore<'a> {
     fn device_file(&self, device_path: &str) -> std::path::PathBuf {
         self.dest_dir.join(device_path.trim_start_matches('/'))
     }
+}
+
+/// Shrink a large `image` with a cheap box filter, leaving it at least twice as large as every
+/// one of `sizes`. Covers are often a few thousand pixels wide, and the fine filter of
+/// [`encode_jpeg`] takes a few hundred milliseconds on each of those; on what this returns it
+/// takes a few, and looks the same.
+fn presized(image: DynamicImage, sizes: &[(u16, u16)]) -> DynamicImage {
+    let width = sizes
+        .iter()
+        .map(|size| u32::from(size.0))
+        .max()
+        .unwrap_or(0)
+        * 2;
+    let height = sizes
+        .iter()
+        .map(|size| u32::from(size.1))
+        .max()
+        .unwrap_or(0)
+        * 2;
+    if width == 0 || height == 0 {
+        return image;
+    }
+    // The largest whole factor that keeps both sides at least that large.
+    let factor = (image.width() / width).min(image.height() / height);
+    if factor < 2 {
+        return image;
+    }
+    image.thumbnail_exact(image.width() / factor, image.height() / factor)
 }
 
 /// Scale `image` to exactly `size`, cropping what does not fit, and encode it as JPEG.
@@ -151,5 +180,19 @@ mod tests {
         assert_eq!(content_hash(b""), "cbf29ce484222325-0");
         assert_eq!(content_hash(b"a"), "af63dc4c8601ec8c-1");
         assert_ne!(content_hash(b"ab"), content_hash(b"ba"));
+    }
+
+    #[test]
+    fn presized_keeps_twice_the_largest_size() {
+        let sizes = [(80, 80), (240, 240)];
+        let size = |width, height| {
+            let image = presized(DynamicImage::new_rgb8(width, height), &sizes);
+            (image.width(), image.height())
+        };
+        assert_eq!(size(3000, 3000), (500, 500));
+        assert_eq!(size(1400, 1000), (700, 500));
+        // Too small to shrink by a whole factor.
+        assert_eq!(size(900, 900), (900, 900));
+        assert_eq!(size(100, 4000), (100, 4000));
     }
 }
