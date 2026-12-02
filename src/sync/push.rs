@@ -7,16 +7,15 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use super::device::{DeviceOptions, reconcile_device_db};
 use super::{
     SyncError, SyncProgress, SyncWarnings, converted_dir, device_relative_path, file_stem_string,
-    find_file_in_formats, reconcile_remote_track_ids, remote_db_dir, today, unique_path_batch,
+    find_file_in_formats, reconcile_remote_track_ids, remote_db_dir, unique_path_batch,
 };
 use crate::bridge::TrackView;
 use crate::ffmpeg;
 use crate::format::SupportedFormat;
 use crate::library::Library;
-use rekordcrate::device::{DeviceExport, TagCategoryId, Track as DeviceTrack};
-use rekordcrate::util::ColorIndex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -29,6 +28,8 @@ pub struct SyncConfig {
     /// Format to convert to when a track has no file in an allowed format. `None` = skip those.
     pub convert_to: Option<SupportedFormat>,
     pub jobs: usize,
+    /// Analyse tracks that have no analysis on the device yet, so players show their waveforms.
+    pub analyze: bool,
 }
 
 pub struct SyncResult {
@@ -80,11 +81,12 @@ struct ConvertJob<'a> {
 
 /// Synchronize local library to a remote destination (additive-only).
 ///
-/// Runs in four phases:
+/// Runs in five phases:
 /// 1. **Metadata update** — push local metadata changes to tracks already on the remote.
 /// 2. **Converting files** — parallel conversion for tracks without a matching format.
 /// 3. **Copying files** — sequential copy to destination + register in remote DB.
-/// 4. **Writing database** — generate the Pioneer PDB.
+/// 4. **Analysing tracks** — waveforms for tracks the device export has no analysis for.
+/// 5. **Writing database** — bring the device's Rekordbox export in line with the remote DB.
 pub fn sync(
     lib: &Library,
     dest_dir: &Path,
@@ -92,6 +94,10 @@ pub fn sync(
     on_progress: &(dyn Fn(SyncProgress) + Sync),
 ) -> Result<SyncResult, SyncError> {
     let warnings = SyncWarnings::new();
+    let device_options = DeviceOptions {
+        analyze: config.analyze,
+        jobs: config.jobs,
+    };
 
     let rdb_dir = remote_db_dir(dest_dir);
     std::fs::create_dir_all(&rdb_dir)?;
@@ -115,8 +121,15 @@ pub fn sync(
     let updated = update_remote_metadata(&local_tracks, &remote_lib, &remote_tracks)?;
 
     if to_sync.is_empty() {
-        // Even with no new files, rebuild the export.pdb so removed tracks leave the device DB.
-        rebuild_device_db(&remote_tracks, dest_dir, &warnings)?;
+        // Even with no new files, the device export may be behind: edited or removed tracks,
+        // or tracks still waiting for their analysis.
+        reconcile_device_db(
+            &remote_tracks,
+            dest_dir,
+            device_options,
+            on_progress,
+            &warnings,
+        )?;
         return Ok(SyncResult {
             synced: 0,
             converted: 0,
@@ -154,14 +167,14 @@ pub fn sync(
     )?;
     skipped += copy_skipped;
 
-    // === PDB Phase ===
-    on_progress(SyncProgress {
-        phase: "Writing database",
-        current: 0,
-        total: 1,
-    });
     let remote_tracks = remote_lib.all_tracks()?;
-    rebuild_device_db(&remote_tracks, dest_dir, &warnings)?;
+    reconcile_device_db(
+        &remote_tracks,
+        dest_dir,
+        device_options,
+        on_progress,
+        &warnings,
+    )?;
 
     Ok(SyncResult {
         synced,
@@ -478,174 +491,6 @@ fn copy_to_destination(
     Ok((synced, converted, skipped))
 }
 
-// ── Device database (export.pdb) ────────────────────────────────────────────
-
-/// Rebuild the device's `export.pdb` and `exportExt.pdb` from scratch via `DeviceExport`.
-///
-/// Tags are applied per track through the export handle, which owns the ext PDB lifecycle.
-///
-/// `create()` is used every push (not `open()`), so the export is always a fresh regeneration from
-/// the remote aoide library — removed local tracks leave the device DB.
-/// ponytail: tradeoff — `create()` also (re)writes default `*SETTING.DAT` files, overwriting any
-/// user-customized CDJ settings on the USB. Accepted for the simpler full-rebuild semantics;
-/// upgrade path = preserve setting files before `create()` or add an append-only `open()` path.
-fn rebuild_device_db(
-    remote_tracks: &[TrackView],
-    dest_dir: &Path,
-    warnings: &SyncWarnings,
-) -> Result<(), SyncError> {
-    let mut export = DeviceExport::create(dest_dir)?;
-    // Created lazily on first use so an export with no tags produces no exportExt.pdb.
-    let mut tag_category = None;
-
-    for tv in remote_tracks {
-        let Some(mut track) = build_device_track(tv, dest_dir) else {
-            warnings.push(format!(
-                "Skipping '{}' in device DB: no supported file format",
-                tv.title
-            ));
-            continue;
-        };
-        let audio_file = dest_dir.join(track.file_path.trim_start_matches('/'));
-        match import_cover(&mut export, &audio_file) {
-            Ok(artwork_path) => track.artwork_path = artwork_path.unwrap_or_default(),
-            Err(e) => warnings.push(format!("No artwork for '{}': {e}", tv.title)),
-        }
-        match export.add_track(&track) {
-            Ok(outcome) => {
-                if !tv.tags.is_empty() {
-                    let cat = *tag_category.get_or_insert_with(|| {
-                        export.create_tag_category("My Tags").unwrap_or_else(|e| {
-                            warnings.push(format!("Failed to create tag category: {e}"));
-                            // A dummy id; add_tags_to_track will reject it, but the warning is
-                            // already logged. This path is unreachable for valid device paths.
-                            TagCategoryId(0)
-                        })
-                    });
-                    export.add_tags_to_track(outcome.id, cat, &tv.tags)?;
-                }
-            }
-            Err(e) => warnings.push(format!("Failed to add '{}' to device DB: {e}", tv.title)),
-        }
-    }
-
-    export.save()?;
-    Ok(())
-}
-
-/// Map a [`TrackView`] to a [`rekordcrate::device::Track`]. `None` if the file format isn't one
-/// pino can export.
-fn build_device_track(tv: &TrackView, dest_dir: &Path) -> Option<DeviceTrack> {
-    let file = tv.files.first()?;
-    let file_type = SupportedFormat::try_from(file.format.as_str()).ok()?;
-
-    let relative = device_relative_path(&file.file_path);
-    let relative_str = relative.to_string_lossy().into_owned();
-    let filename = relative
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map_or_else(|| relative_str.clone(), ToOwned::to_owned);
-    let file_size = std::fs::metadata(dest_dir.join("Contents").join(&relative))
-        .map_or(0, |m| u32::try_from(m.len()).unwrap_or(u32::MAX));
-
-    // TrackView.tempo is plain BPM (f32); device::Track.tempo is the same, and the writer encodes
-    // centi-BPM internally, so this is a direct copy.
-    Some(DeviceTrack {
-        title: tv.title.clone(),
-        artist: tv.artist.clone(),
-        album: tv.album.clone(),
-        genre: tv.genre.clone(),
-        key: tv.key.clone(),
-        label: tv.label.clone(),
-        composer: tv.composer.clone(),
-        remixer: tv.remixer.clone(),
-        orig_artist: String::new(),
-        comment: tv.comment.clone(),
-        isrc: tv.isrc.clone(),
-        lyricist: tv.lyricist.clone(),
-        mix_name: tv.mix_name.clone(),
-        release_date: tv.release_date.clone(),
-        date_added: today(),
-        file_path: format!("/Contents/{relative_str}"),
-        filename,
-        // Filled in from the cover embedded in the audio file, see `import_cover`.
-        artwork_path: String::new(),
-        message: String::new(),
-        tempo: tv.tempo,
-        bitrate: file.bitrate,
-        sample_rate: file.sample_rate,
-        sample_depth: 16,
-        duration_secs: tv.duration_secs,
-        file_size,
-        track_number: tv.track_number,
-        disc_number: tv.disc_number,
-        year: tv.year,
-        play_count: 0,
-        rating: tv.rating.into(),
-        color: color_index_from_u8(tv.color),
-        file_type: file_type.into(),
-        autoload_hotcues: true,
-    })
-}
-
-/// Import the cover embedded in `audio_file` as device artwork and return its device path, or
-/// `None` if the file has no cover.
-///
-/// Identical covers get the same scratch file name, which is what `import_artwork` keys on, so
-/// the tracks of an album share one artwork.
-fn import_cover(export: &mut DeviceExport, audio_file: &Path) -> Result<Option<String>, SyncError> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    let Some((extension, image)) = embedded_cover(audio_file) else {
-        return Ok(None);
-    };
-    let mut hasher = DefaultHasher::new();
-    image.hash(&mut hasher);
-    let scratch =
-        std::env::temp_dir().join(format!("pino-cover-{:016x}.{extension}", hasher.finish()));
-
-    std::fs::write(&scratch, image)?;
-    let imported = export.import_artwork(&scratch);
-    let _ = std::fs::remove_file(&scratch);
-    Ok(Some(imported?))
-}
-
-/// The front cover embedded in an audio file (or else its first picture), as the image's file
-/// extension and bytes.
-fn embedded_cover(audio_file: &Path) -> Option<(String, Vec<u8>)> {
-    use lofty::config::ParseOptions;
-    use lofty::file::TaggedFileExt;
-    use lofty::picture::PictureType;
-    use lofty::probe::Probe;
-
-    let file = Probe::open(audio_file)
-        .ok()?
-        .options(ParseOptions::new().read_properties(false))
-        .read()
-        .ok()?;
-    let pictures = || file.tags().iter().flat_map(lofty::tag::Tag::pictures);
-    let picture = pictures()
-        .find(|picture| picture.pic_type() == PictureType::CoverFront)
-        .or_else(|| pictures().next())?;
-    let extension = picture.mime_type()?.ext()?;
-    Some((extension.to_owned(), picture.data().to_vec()))
-}
-
-/// Map a `u8` color value to a [`ColorIndex`].
-fn color_index_from_u8(value: u8) -> ColorIndex {
-    match value {
-        1 => ColorIndex::Pink,
-        2 => ColorIndex::Red,
-        3 => ColorIndex::Orange,
-        4 => ColorIndex::Yellow,
-        5 => ColorIndex::Green,
-        6 => ColorIndex::Aqua,
-        7 => ColorIndex::Blue,
-        8 => ColorIndex::Purple,
-        _ => ColorIndex::None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,81 +533,45 @@ mod tests {
         assert!(metadata_differs(&local, &remote));
     }
 
-    /// A 1×1 PNG.
-    const COVER: &[u8] = &[
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
-        0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00,
-        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-    ];
-
-    /// Write a silent WAV to `path`, optionally with [`COVER`] embedded as its front cover.
-    fn write_audio(path: &Path, with_cover: bool) {
-        use lofty::config::WriteOptions;
-        use lofty::picture::{MimeType, Picture, PictureType};
-        use lofty::tag::{Tag, TagExt, TagType};
-
-        std::fs::write(path, crate::library::db_tests::silent_wav()).unwrap();
-        if with_cover {
-            let mut tag = Tag::new(TagType::Id3v2);
-            tag.push_picture(
-                Picture::unchecked(COVER.to_vec())
-                    .pic_type(PictureType::CoverFront)
-                    .mime_type(MimeType::Png)
-                    .build(),
-            );
-            tag.save_to_path(path, WriteOptions::default()).unwrap();
-        }
-    }
-
-    fn device_track(file_name: &str) -> TrackView {
-        TrackView {
-            title: file_name.to_owned(),
-            files: vec![crate::bridge::TrackFileView {
-                file_path: file_name.to_owned(),
-                format: "wav".to_owned(),
-                ..Default::default()
-            }],
-            ..TrackView::default()
-        }
-    }
-
     #[test]
-    fn embedded_covers_become_device_artwork() {
-        let dest = std::env::temp_dir().join(format!("pino-test-{}", uuid::Uuid::new_v4()));
-        let contents = dest.join("Contents");
-        std::fs::create_dir_all(&contents).unwrap();
-        write_audio(&contents.join("a.wav"), true);
-        write_audio(&contents.join("b.wav"), true);
-        write_audio(&contents.join("plain.wav"), false);
+    fn sync_writes_a_device_export() {
+        let dir = std::env::temp_dir().join(format!("pino-test-{}", uuid::Uuid::new_v4()));
+        let music = dir.join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let files: Vec<_> = ["a.wav", "b.wav"].iter().map(|n| music.join(n)).collect();
+        for file in &files {
+            std::fs::write(file, crate::library::db_tests::silent_wav()).unwrap();
+        }
+        let lib = Library::open(&dir.join("db")).unwrap();
+        lib.import_files_with_progress(&files, None).unwrap();
 
-        let tracks = ["a.wav", "b.wav", "plain.wav"].map(device_track);
-        let warnings = SyncWarnings::new();
-        rebuild_device_db(&tracks, &dest, &warnings).unwrap();
-        assert_eq!(warnings.into_vec(), Vec::<String>::new());
+        let usb = dir.join("usb");
+        let config = SyncConfig {
+            supported_formats: vec![SupportedFormat::Wav],
+            convert_to: None,
+            jobs: 1,
+            analyze: false,
+        };
+        let first = sync(&lib, &usb, &config, &|_| {}).unwrap();
+        assert_eq!(first.warnings, Vec::<String>::new());
+        assert_eq!((first.synced, first.skipped), (2, 0));
 
-        let artwork_paths: Vec<_> = DeviceExport::open(&dest)
-            .unwrap()
+        let mut export = rekordlib::Export::open(&usb).unwrap();
+        let mut paths: Vec<_> = export
             .tracks()
             .unwrap()
-            .into_iter()
-            .map(|(_, track)| track.artwork_path)
+            .map(|track| track.unwrap().file_path)
             .collect();
-        // Both covered tracks share one artwork; the plain one has none.
-        let shared = "/PIONEER/Artwork/00001/a1.jpg";
-        assert_eq!(artwork_paths, [shared, shared, ""]);
-        assert!(dest.join("PIONEER/Artwork/00001/a1.jpg").is_file());
-        assert!(dest.join("PIONEER/Artwork/00001/a1_m.jpg").is_file());
+        paths.sort();
+        assert_eq!(paths, ["/Contents/a.wav", "/Contents/b.wav"]);
+        assert!(usb.join("Contents/a.wav").is_file());
+        drop(export);
 
-        std::fs::remove_dir_all(&dest).unwrap();
-    }
+        let second = sync(&lib, &usb, &config, &|_| {}).unwrap();
+        assert_eq!(second.to_string(), "Everything is up to date.");
+        assert_eq!(second.warnings, Vec::<String>::new());
 
-    #[test]
-    fn color_index_mapping() {
-        assert!(matches!(color_index_from_u8(0), ColorIndex::None));
-        assert!(matches!(color_index_from_u8(1), ColorIndex::Pink));
-        assert!(matches!(color_index_from_u8(8), ColorIndex::Purple));
-        assert!(matches!(color_index_from_u8(9), ColorIndex::None));
+        drop(lib);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

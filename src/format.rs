@@ -7,7 +7,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use rekordcrate::util::FileType;
+use rekordlib::file_type;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,14 +46,15 @@ impl From<SupportedFormat> for &'static str {
     }
 }
 
-impl From<SupportedFormat> for FileType {
-    fn from(fmt: SupportedFormat) -> Self {
-        match fmt {
-            SupportedFormat::Mp3 => FileType::Mp3,
-            SupportedFormat::Wav => FileType::Wav,
-            SupportedFormat::Aiff => FileType::Aiff,
-            SupportedFormat::M4a => FileType::M4a,
-            SupportedFormat::Flac => FileType::Flac,
+impl SupportedFormat {
+    /// The format as a device export stores it: one of [`rekordlib::file_type`].
+    pub fn device_file_type(self) -> u16 {
+        match self {
+            Self::Mp3 => file_type::MP3,
+            Self::Wav => file_type::WAV,
+            Self::Aiff => file_type::AIFF,
+            Self::M4a => file_type::M4A,
+            Self::Flac => file_type::FLAC,
         }
     }
 }

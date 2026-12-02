@@ -7,9 +7,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+mod artwork;
+mod device;
 mod import;
 mod pull;
 mod push;
+// Not called until the settings UI exists.
+#[allow(dead_code)]
+pub mod settings;
 
 pub use import::{import_files, import_folder};
 pub use pull::{PullResult, pull_from_remote};
@@ -47,7 +52,7 @@ impl SyncWarnings {
 pub enum SyncError {
     Library(String),
     Io(std::io::Error),
-    Pdb(rekordcrate::Error),
+    Device(rekordlib::Error),
     NoRemoteDb,
     Overflow,
 }
@@ -57,7 +62,7 @@ impl fmt::Display for SyncError {
         match self {
             Self::Library(e) => write!(f, "Library error: {e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
-            Self::Pdb(e) => write!(f, "PDB generation failed: {e}"),
+            Self::Device(e) => write!(f, "Device database error: {e}"),
             Self::NoRemoteDb => write!(f, "No pino database found on this device"),
             Self::Overflow => write!(f, "Numeric value exceeds supported range"),
         }
@@ -76,15 +81,9 @@ impl From<std::io::Error> for SyncError {
     }
 }
 
-impl From<rekordcrate::Error> for SyncError {
-    fn from(e: rekordcrate::Error) -> Self {
-        Self::Pdb(e)
-    }
-}
-
-impl From<rekordcrate::pdb::string::StringError> for SyncError {
-    fn from(e: rekordcrate::pdb::string::StringError) -> Self {
-        Self::Pdb(e.into())
+impl From<rekordlib::Error> for SyncError {
+    fn from(e: rekordlib::Error) -> Self {
+        Self::Device(e)
     }
 }
 

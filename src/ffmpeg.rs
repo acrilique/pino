@@ -57,6 +57,57 @@ fn run(src: &Path, dest: &Path, target: SupportedFormat, keep_cover: bool) -> st
     Ok(())
 }
 
+/// Sample rate of [`decode_pcm`]'s output: the only one the device waveform analysis supports.
+pub const PCM_SAMPLE_RATE: u32 = 44_100;
+
+/// Decode `src` to interleaved stereo samples in [-1, 1) at [`PCM_SAMPLE_RATE`].
+pub fn decode_pcm(src: &Path) -> std::io::Result<Vec<f32>> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(src)
+        .args(["-vn", "-f", "f32le", "-ac", "2", "-ar"])
+        .arg(PCM_SAMPLE_RATE.to_string())
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        // Not read, so not piped: a full pipe would stall ffmpeg.
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+
+    // Converted chunk by chunk, so the raw bytes of a whole track are never held too.
+    let mut samples = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    let mut filled = 0;
+    loop {
+        let read = stdout.read(&mut chunk[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+        let whole = filled - filled % 4;
+        samples.extend(
+            chunk[..whole]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes)),
+        );
+        chunk.copy_within(whole..filled, 0);
+        filled -= whole;
+    }
+
+    if !child.wait()?.success() {
+        return Err(std::io::Error::other("ffmpeg could not decode the file"));
+    }
+    // Whole stereo frames only.
+    samples.truncate(samples.len() - samples.len() % 2);
+    Ok(samples)
+}
+
 pub fn check_available() -> bool {
     std::process::Command::new("ffmpeg")
         .arg("-version")

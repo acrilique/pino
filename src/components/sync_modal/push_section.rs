@@ -30,6 +30,7 @@ pub fn PushSection(
     let mut format_enabled = state.format_enabled;
     let mut convert_to = state.convert_to;
     let mut auto_convert = state.auto_convert;
+    let mut analyze = state.analyze;
     let mut syncing = state.syncing;
     let mut log_entries = state.log_entries;
     let mut sync_status = state.sync_status;
@@ -48,6 +49,7 @@ pub fn PushSection(
             supported_formats: supported,
             convert_to: convert_fmt,
             jobs: jobs(),
+            analyze: analyze(),
         };
 
         let lib = consume_context::<Arc<Library>>();
@@ -102,6 +104,17 @@ pub fn PushSection(
                         "{name}"
                     }
                 }
+            }
+        }
+
+        div { class: "field",
+            label { class: "checkbox-label",
+                input {
+                    r#type: "checkbox",
+                    checked: analyze(),
+                    oninput: move |_| analyze.set(!analyze()),
+                }
+                "Generate waveforms (needs ffmpeg)"
             }
         }
 
