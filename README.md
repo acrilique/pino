@@ -35,7 +35,7 @@ You can download pre-built binaries of the app from the [releases page](https://
 - On Debian and Ubuntu, these packages:
 
 ```sh
-sudo apt-get install build-essential lld libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+sudo apt-get install build-essential lld libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev
 ```
 
 ## Getting Started
