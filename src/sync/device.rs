@@ -7,11 +7,12 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The device's Rekordbox export (`export.pdb`, `exportLibrary.db`, the analysis files), kept in
-//! step with the pino library on the device through rekordlib.
+//! The Rekordbox export is the only record of a device's tracks: a second database beside it
+//! would have to be kept in step with it. The export has no place for pino's track ids, though,
+//! so a small manifest carries those.
 
 use super::artwork::ArtworkStore;
-use super::{SyncError, SyncProgress, SyncWarnings, device_relative_path, remote_db_dir, today};
+use super::{SyncError, SyncProgress, SyncWarnings, pino_dir, today, track_identity_key};
 use crate::bridge::{TrackFileView, TrackView};
 use crate::ffmpeg;
 use crate::format::SupportedFormat;
@@ -21,7 +22,7 @@ use rekordlib::{
     TrackInput, TrackPatch,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -32,13 +33,13 @@ const TAG_CATEGORY: &str = "My Tags";
 /// only a few run at once whatever the number of conversion jobs.
 const MAX_ANALYSIS_JOBS: usize = 4;
 
-/// What pino remembers about the export it wrote, stored beside the pino database on the device.
+/// Stored in `pino/device.toml`.
 #[derive(Serialize, Deserialize, Default)]
 struct Manifest {
-    /// Device paths of the tracks pino put in the export. Only these are ever removed from it,
-    /// so tracks another program exported stay.
+    /// Device path → pino track id. Keyed by path because that is what identifies a track in
+    /// the export.
     #[serde(default)]
-    tracks: BTreeSet<String>,
+    tracks: BTreeMap<String, String>,
     /// Cover hash → artwork id.
     #[serde(default)]
     artwork: BTreeMap<String, u32>,
@@ -46,14 +47,13 @@ struct Manifest {
 
 impl Manifest {
     fn path(dest_dir: &Path) -> PathBuf {
-        remote_db_dir(dest_dir).join("device.toml")
+        pino_dir(dest_dir).join("device.toml")
     }
 
-    fn load(dest_dir: &Path) -> Self {
+    fn load(dest_dir: &Path) -> Option<Self> {
         std::fs::read_to_string(Self::path(dest_dir))
             .ok()
             .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
     }
 
     fn save(&self, dest_dir: &Path) -> Result<(), SyncError> {
@@ -66,7 +66,7 @@ impl Manifest {
     }
 }
 
-/// Options of [`reconcile_device_db`].
+/// Options of [`Device::reconcile`].
 #[derive(Clone, Copy)]
 pub(super) struct DeviceOptions {
     /// Analyse tracks that have no analysis yet, so players show their waveforms.
@@ -74,7 +74,8 @@ pub(super) struct DeviceOptions {
     pub jobs: usize,
 }
 
-/// Open the export at `dest_dir`, or start a new one when the device has none.
+/// Open the export at `dest_dir`, or start a new one when the device has none. Starting one
+/// writes nothing until it is saved, so this is safe on a device that is only being read.
 pub(crate) fn open_export(dest_dir: &Path) -> Result<(Export, Vec<Track>), SyncError> {
     let opened = Export::open(dest_dir).and_then(|mut export| {
         let tracks = export.tracks()?.collect::<rekordlib::Result<Vec<_>>>()?;
@@ -92,12 +93,13 @@ pub(crate) fn open_export(dest_dir: &Path) -> Result<(Export, Vec<Track>), SyncE
     }
 }
 
-/// A track of the device's pino library, as the export should carry it.
 struct Wanted<'a> {
     tv: &'a TrackView,
-    file: &'a TrackFileView,
+    /// The device's copy was made from the library's file of the same format, so that file's
+    /// bitrate and sample rate are the copy's. `None` if the library no longer has it.
+    file: Option<&'a TrackFileView>,
     /// `/Contents/...`: the key a track has in the export.
-    device_path: String,
+    device_path: &'a str,
     filename: String,
     audio_file: PathBuf,
     file_type: u16,
@@ -105,30 +107,23 @@ struct Wanted<'a> {
 }
 
 impl<'a> Wanted<'a> {
-    /// `None` if the track's file format isn't one pino can export.
-    fn new(tv: &'a TrackView, dest_dir: &Path) -> Option<Self> {
-        let file = tv.files.first()?;
-        let format = SupportedFormat::try_from(file.format.as_str()).ok()?;
-
-        let relative = device_relative_path(&file.file_path);
-        // Device paths use `/` whatever the host does.
-        let relative_str = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        let filename = relative
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map_or_else(|| relative_str.clone(), ToOwned::to_owned);
-        let audio_file = dest_dir.join("Contents").join(&relative);
+    /// `None` if the file's format isn't one pino can export.
+    fn new(tv: &'a TrackView, device_path: &'a str, dest_dir: &Path) -> Option<Self> {
+        let relative = Path::new(device_path.trim_start_matches('/'));
+        let format = SupportedFormat::try_from(relative.extension()?.to_str()?).ok()?;
+        let file = tv
+            .files
+            .iter()
+            .find(|file| SupportedFormat::try_from(file.format.as_str()) == Ok(format));
+        let filename = relative.file_name()?.to_str()?.to_owned();
+        let audio_file = dest_dir.join(relative);
         let file_size = std::fs::metadata(&audio_file)
             .map_or(0, |m| u32::try_from(m.len()).unwrap_or(u32::MAX));
 
         Some(Self {
             tv,
             file,
-            device_path: format!("/Contents/{relative_str}"),
+            device_path,
             filename,
             audio_file,
             file_type: format.device_file_type(),
@@ -158,14 +153,14 @@ impl<'a> Wanted<'a> {
             mix_name: &tv.mix_name,
             release_date: &tv.release_date,
             date_added: today,
-            file_path: &self.device_path,
+            file_path: self.device_path,
             filename: &self.filename,
             artwork_device_path,
             analyze_date: if analysis.is_some() { today } else { "" },
             analysis,
             tempo: tv.tempo,
-            bitrate: self.file.bitrate,
-            sample_rate: self.file.sample_rate,
+            bitrate: self.file.map_or(0, |file| file.bitrate),
+            sample_rate: self.file.map_or(0, |file| file.sample_rate),
             sample_depth: 16,
             duration_secs: tv.duration_secs,
             file_size: self.file_size,
@@ -180,13 +175,14 @@ impl<'a> Wanted<'a> {
         }
     }
 
-    /// The changes that bring `current` in line with this track, or `None` if there are none.
+    /// Also says whether the patch carries an edit the user made, as opposed to a property of
+    /// the file or a new analysis: only the former is worth reporting as an update.
     fn patch<'b>(
         &'b self,
         current: &Track,
         analysis: Option<&'b Analysis>,
         today: &'b str,
-    ) -> Option<TrackPatch<'b>> {
+    ) -> (Option<TrackPatch<'b>>, bool) {
         let tv = self.tv;
         let mut patch = TrackPatch::default();
         let mut changed = false;
@@ -206,147 +202,322 @@ impl<'a> Wanted<'a> {
         set!(label, tv.label.as_str());
         set!(composer, tv.composer.as_str());
         set!(remixer, tv.remixer.as_str());
-        set!(comment, tv.comment.as_str());
+        // The export pads a short comment with spaces, to give the track's row its least size.
+        if current.comment.trim_end() != tv.comment.trim_end() {
+            patch.comment = Some(tv.comment.as_str());
+            changed = true;
+        }
         set!(isrc, tv.isrc.as_str());
         set!(lyricist, tv.lyricist.as_str());
         set!(mix_name, tv.mix_name.as_str());
         set!(release_date, tv.release_date.as_str());
-        set!(bitrate, self.file.bitrate);
-        set!(sample_rate, self.file.sample_rate);
-        set!(duration_secs, tv.duration_secs);
-        set!(file_size, self.file_size);
         set!(track_number, tv.track_number);
         set!(disc_number, tv.disc_number);
         set!(year, tv.year);
         set!(rating, tv.rating.min(5));
         set!(color, device_color(tv.color));
-        set!(file_type, self.file_type);
         // The export stores hundredths of a BPM, so what it hands back is rounded.
         if (current.tempo - tv.tempo).abs() > 0.006 {
             patch.tempo = Some(tv.tempo);
             changed = true;
+        }
+        let edited = changed;
+
+        set!(duration_secs, tv.duration_secs);
+        set!(file_size, self.file_size);
+        set!(file_type, self.file_type);
+        if let Some(file) = self.file {
+            set!(bitrate, file.bitrate);
+            set!(sample_rate, file.sample_rate);
         }
         if let Some(analysis) = analysis {
             patch.analysis = Some(analysis);
             patch.analyze_date = Some(today);
             changed = true;
         }
-        changed.then_some(patch)
+        (changed.then_some(patch), edited)
     }
 }
 
-/// Bring the device's export in line with `remote_tracks`, the pino library on the device.
-///
-/// Tracks the export lacks are added (with their cover and, if wanted, their analysis), tracks
-/// whose metadata changed are updated, and tracks pino exported earlier that left the library are
-/// removed. Everything else in the export is left alone: playlists, play history, the player
-/// settings, and tracks another program put there.
-pub(super) fn reconcile_device_db(
-    remote_tracks: &[TrackView],
-    dest_dir: &Path,
-    options: DeviceOptions,
-    on_progress: &(dyn Fn(SyncProgress) + Sync),
-    warnings: &SyncWarnings,
-) -> Result<(), SyncError> {
-    let (mut export, existing) = open_export(dest_dir)?;
-    let mut manifest = Manifest::load(dest_dir);
-    let existing_by_path: HashMap<&str, &Track> = existing
-        .iter()
-        .map(|track| (track.file_path.as_str(), track))
-        .collect();
+pub(super) struct DeviceTrack {
+    pub id: String,
+    pub audio_file: PathBuf,
+    /// `None` if the export doesn't carry the track, which leaves the file's own tags.
+    pub metadata: Option<TrackView>,
+}
 
-    let mut wanted = Vec::new();
-    let mut wanted_paths = HashSet::new();
-    for tv in remote_tracks {
-        match Wanted::new(tv, dest_dir) {
-            // Two library entries for one file would be one track in the export anyway.
-            Some(track) if wanted_paths.insert(track.device_path.clone()) => wanted.push(track),
-            Some(_) => {}
-            None => warnings.push(format!(
-                "Skipping '{}' in device DB: no supported file format",
-                tv.title
-            )),
-        }
-    }
+pub(super) struct Device<'a> {
+    dest_dir: &'a Path,
+    export: Export,
+    /// As they were when the export was opened: the state to diff against.
+    existing: Vec<Track>,
+    manifest: Manifest,
+}
 
-    let analyses = if options.analyze {
-        let to_analyze: Vec<(usize, &Wanted)> = wanted
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| {
-                existing_by_path
-                    .get(track.device_path.as_str())
-                    .is_none_or(|current| !current.has_analysis)
-            })
-            .collect();
-        analyze_tracks(&to_analyze, options.jobs, on_progress, warnings)
-    } else {
-        HashMap::new()
-    };
-
-    let mut artwork = ArtworkStore::new(
-        dest_dir,
-        &mut manifest.artwork,
-        existing
-            .iter()
-            .filter(|track| !track.artwork_device_path.is_empty())
-            .map(|track| track.artwork_device_path.clone())
-            .collect(),
-    );
-    let mut covers = import_covers(
-        &wanted,
-        &existing_by_path,
-        &mut artwork,
-        on_progress,
-        warnings,
-    );
-
-    on_progress(SyncProgress {
-        phase: "Writing database",
-        current: 0,
-        total: 1,
-    });
-
-    let today = today();
-    let mut tags = TagIndex::load(&mut export)?;
-
-    for (index, track) in wanted.iter().enumerate() {
-        let title = &track.tv.title;
-        let waveforms = analyses.get(&index);
-        let (id, is_new) = if let Some(current) = existing_by_path.get(track.device_path.as_str()) {
-            if let Some(patch) = track.patch(current, waveforms, &today)
-                && let Err(e) = export.update_track(current.id, &patch)
-            {
-                warnings.push(format!("Failed to update '{title}' in device DB: {e}"));
-            }
-            (current.id, false)
-        } else {
-            let artwork_path = covers.remove(&index).unwrap_or_default();
-            match export.add_track(&track.input(&artwork_path, waveforms, &today)) {
-                Ok(added) => (added.id, added.is_new),
-                Err(e) => {
-                    warnings.push(format!("Failed to add '{title}' to device DB: {e}"));
-                    continue;
-                }
-            }
+impl<'a> Device<'a> {
+    /// `None` if pino never pushed to the device.
+    pub fn open(dest_dir: &'a Path) -> Result<Option<Self>, SyncError> {
+        let Some(manifest) = Manifest::load(dest_dir) else {
+            return Ok(None);
         };
-        manifest.tracks.insert(track.device_path.clone());
-        if let Err(e) = tags.apply(&mut export, id, &track.tv.tags, is_new) {
-            warnings.push(format!("Failed to tag '{title}' in device DB: {e}"));
-        }
+        Self::with_manifest(dest_dir, manifest).map(Some)
     }
 
-    for current in &existing {
-        if !wanted_paths.contains(&current.file_path)
-            && manifest.tracks.contains(&current.file_path)
+    pub fn open_or_new(dest_dir: &'a Path) -> Result<Self, SyncError> {
+        let manifest = Manifest::load(dest_dir).unwrap_or_default();
+        Self::with_manifest(dest_dir, manifest)
+    }
+
+    fn with_manifest(dest_dir: &'a Path, manifest: Manifest) -> Result<Self, SyncError> {
+        let (export, existing) = open_export(dest_dir)?;
+        Ok(Self {
+            dest_dir,
+            export,
+            existing,
+            manifest,
+        })
+    }
+
+    pub fn track_ids(&self) -> HashSet<&str> {
+        self.manifest.tracks.values().map(String::as_str).collect()
+    }
+
+    pub fn track_paths(&self) -> impl Iterator<Item = &str> {
+        self.manifest.tracks.keys().map(String::as_str)
+    }
+
+    pub fn record(&mut self, filename: &str, id: &str) {
+        self.manifest
+            .tracks
+            .insert(format!("/Contents/{filename}"), id.to_owned());
+    }
+
+    pub fn save_manifest(&self) -> Result<(), SyncError> {
+        self.manifest.save(self.dest_dir)
+    }
+
+    /// Two libraries that import the same music each make up their own ids, so a device one of
+    /// them pushed to would look to the other like it holds none of its tracks. A match must be
+    /// unambiguous (exactly one track of the library, not on the device already), since a wrong
+    /// one would tie a track to another track's file. Nothing is saved here, so that a status
+    /// check or a pull can use this without writing to the device.
+    pub fn adopt_local_ids(&mut self, local_tracks: &[TrackView]) {
+        let local_ids: HashSet<&str> = local_tracks.iter().map(|t| t.id.as_str()).collect();
+        if self
+            .manifest
+            .tracks
+            .values()
+            .all(|id| local_ids.contains(id.as_str()))
         {
-            export.remove_track(current.id, true)?;
+            return;
+        }
+
+        let mut local_by_key: HashMap<String, Vec<&TrackView>> = HashMap::new();
+        for local in local_tracks {
+            if let Some(key) = track_identity_key(local) {
+                local_by_key.entry(key).or_default().push(local);
+            }
+        }
+        let existing_by_path: HashMap<&str, &Track> = self
+            .existing
+            .iter()
+            .map(|track| (track.file_path.as_str(), track))
+            .collect();
+        let mut on_device: HashSet<String> = self.manifest.tracks.values().cloned().collect();
+
+        for (path, id) in &mut self.manifest.tracks {
+            if local_ids.contains(id.as_str()) {
+                continue;
+            }
+            let Some(key) = existing_by_path
+                .get(path.as_str())
+                .and_then(|track| track_identity_key(&view_of(track, id, Vec::new())))
+            else {
+                continue;
+            };
+            if let Some([local]) = local_by_key.get(&key).map(Vec::as_slice)
+                && on_device.insert(local.id.clone())
+            {
+                id.clone_from(&local.id);
+            }
         }
     }
-    manifest.tracks.retain(|path| wanted_paths.contains(path));
 
-    export.save()?;
-    manifest.save(dest_dir)
+    pub fn missing_from(
+        &mut self,
+        local_ids: &HashSet<&str>,
+    ) -> Result<Vec<DeviceTrack>, SyncError> {
+        let tags = TagIndex::load(&mut self.export)?;
+        let existing_by_path: HashMap<&str, &Track> = self
+            .existing
+            .iter()
+            .map(|track| (track.file_path.as_str(), track))
+            .collect();
+
+        let mut missing = Vec::new();
+        for (path, id) in &self.manifest.tracks {
+            if local_ids.contains(id.as_str()) {
+                continue;
+            }
+            let metadata = match existing_by_path.get(path.as_str()) {
+                Some(track) => {
+                    let names = tags.names_of(&mut self.export, track.id)?;
+                    Some(view_of(track, id, names))
+                }
+                None => None,
+            };
+            missing.push(DeviceTrack {
+                id: id.clone(),
+                audio_file: self.dest_dir.join(path.trim_start_matches('/')),
+                metadata,
+            });
+        }
+        Ok(missing)
+    }
+
+    /// Only the tracks both the manifest and `local_tracks` have are touched. The rest of the
+    /// export belongs to someone else: playlists, play history and player settings to the user
+    /// and their players, other tracks to the program or the library that put them there.
+    ///
+    /// Returns how many tracks had an edit of the user's applied.
+    pub fn reconcile(
+        mut self,
+        local_tracks: &[TrackView],
+        options: DeviceOptions,
+        on_progress: &(dyn Fn(SyncProgress) + Sync),
+        warnings: &SyncWarnings,
+    ) -> Result<u32, SyncError> {
+        let dest_dir = self.dest_dir;
+        let existing_by_path: HashMap<&str, &Track> = self
+            .existing
+            .iter()
+            .map(|track| (track.file_path.as_str(), track))
+            .collect();
+        let local_by_id: HashMap<&str, &TrackView> =
+            local_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+
+        let mut wanted = Vec::new();
+        for (path, id) in &self.manifest.tracks {
+            let Some(tv) = local_by_id.get(id.as_str()) else {
+                continue;
+            };
+            match Wanted::new(tv, path, dest_dir) {
+                Some(track) => wanted.push(track),
+                None => warnings.push(format!(
+                    "Skipping '{}' in device DB: no supported file format",
+                    tv.title
+                )),
+            }
+        }
+
+        let analyses = if options.analyze {
+            let to_analyze: Vec<(usize, &Wanted)> = wanted
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| {
+                    existing_by_path
+                        .get(track.device_path)
+                        .is_none_or(|current| !current.has_analysis)
+                })
+                .collect();
+            analyze_tracks(&to_analyze, options.jobs, on_progress, warnings)
+        } else {
+            HashMap::new()
+        };
+
+        let mut artwork = ArtworkStore::new(
+            dest_dir,
+            &mut self.manifest.artwork,
+            self.existing
+                .iter()
+                .filter(|track| !track.artwork_device_path.is_empty())
+                .map(|track| track.artwork_device_path.clone())
+                .collect(),
+        );
+        let mut covers = import_covers(
+            &wanted,
+            &existing_by_path,
+            &mut artwork,
+            on_progress,
+            warnings,
+        );
+
+        on_progress(SyncProgress {
+            phase: "Writing database",
+            current: 0,
+            total: 1,
+        });
+
+        let export = &mut self.export;
+        let today = today();
+        let mut tags = TagIndex::load(export)?;
+        let mut updated = 0u32;
+
+        for (index, track) in wanted.iter().enumerate() {
+            let title = &track.tv.title;
+            let waveforms = analyses.get(&index);
+            let mut edited = false;
+            let (id, is_new) = if let Some(current) = existing_by_path.get(track.device_path) {
+                let (patch, metadata_edited) = track.patch(current, waveforms, &today);
+                if let Some(patch) = patch {
+                    match export.update_track(current.id, &patch) {
+                        Ok(()) => edited = metadata_edited,
+                        Err(e) => {
+                            warnings.push(format!("Failed to update '{title}' in device DB: {e}"));
+                        }
+                    }
+                }
+                (current.id, false)
+            } else {
+                let artwork_path = covers.remove(&index).unwrap_or_default();
+                match export.add_track(&track.input(&artwork_path, waveforms, &today)) {
+                    Ok(added) => (added.id, added.is_new),
+                    Err(e) => {
+                        warnings.push(format!("Failed to add '{title}' to device DB: {e}"));
+                        continue;
+                    }
+                }
+            };
+            match tags.apply(export, id, &track.tv.tags, is_new) {
+                Ok(retagged) => edited |= retagged && !is_new,
+                Err(e) => warnings.push(format!("Failed to tag '{title}' in device DB: {e}")),
+            }
+            updated += u32::from(edited);
+        }
+
+        export.save()?;
+        self.manifest.save(dest_dir)?;
+        Ok(updated)
+    }
+}
+
+fn view_of(track: &Track, id: &str, tags: Vec<String>) -> TrackView {
+    TrackView {
+        id: id.to_owned(),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        genre: track.genre.clone(),
+        composer: track.composer.clone(),
+        label: track.label.clone(),
+        remixer: track.remixer.clone(),
+        key: track.key.clone(),
+        // The export pads a short comment with spaces, which are not the user's.
+        comment: track.comment.trim_end().to_owned(),
+        isrc: track.isrc.clone(),
+        lyricist: track.lyricist.clone(),
+        mix_name: track.mix_name.clone(),
+        release_date: track.release_date.clone(),
+        duration_secs: track.duration_secs,
+        tempo: track.tempo,
+        year: track.year,
+        track_number: track.track_number,
+        disc_number: track.disc_number,
+        rating: track.rating,
+        color: track.color,
+        tags,
+        ..TrackView::default()
+    }
 }
 
 /// Put the covers of the tracks the export lacks on the device, returning each cover's device
@@ -361,7 +532,7 @@ fn import_covers(
     let new_tracks: Vec<(usize, &Wanted)> = wanted
         .iter()
         .enumerate()
-        .filter(|(_, track)| !existing_by_path.contains_key(track.device_path.as_str()))
+        .filter(|(_, track)| !existing_by_path.contains_key(track.device_path))
         .collect();
     let total = u32::try_from(new_tracks.len()).unwrap_or(u32::MAX);
 
@@ -470,22 +641,35 @@ impl TagIndex {
         Ok(Self { category, by_name })
     }
 
-    /// Make the tags `track` carries in pino's category exactly `names`. Tags of other
-    /// categories are not touched.
+    fn names_of(&self, export: &mut Export, track: TrackId) -> Result<Vec<String>, SyncError> {
+        let by_id: HashMap<TagId, &str> = self
+            .by_name
+            .iter()
+            .map(|(name, &id)| (id, name.as_str()))
+            .collect();
+        Ok(export
+            .track_tag_ids(track)?
+            .iter()
+            .filter_map(|id| by_id.get(id).map(|&name| name.to_owned()))
+            .collect())
+    }
+
+    /// Make the tags `track` carries in pino's category exactly `names`, returning whether that
+    /// changed any. Tags of other categories are not touched.
     fn apply(
         &mut self,
         export: &mut Export,
         track: TrackId,
         names: &[String],
         is_new: bool,
-    ) -> Result<(), SyncError> {
+    ) -> Result<bool, SyncError> {
         let names: Vec<&str> = names
             .iter()
             .map(String::as_str)
             .filter(|name| !name.is_empty())
             .collect();
         if names.is_empty() && (is_new || self.by_name.is_empty()) {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut wanted = Vec::with_capacity(names.len());
@@ -528,7 +712,7 @@ impl TagIndex {
         if !missing.is_empty() {
             export.add_tags_to_track(track, &missing)?;
         }
-        Ok(())
+        Ok(!stale.is_empty() || !missing.is_empty())
     }
 }
 
@@ -560,9 +744,9 @@ mod tests {
     ];
 
     /// A device directory that is removed with the fixture.
-    struct Device(PathBuf);
+    struct Usb(PathBuf);
 
-    impl Device {
+    impl Usb {
         fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("pino-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(dir.join("Contents")).unwrap();
@@ -590,9 +774,25 @@ mod tests {
         }
 
         fn reconcile(&self, tracks: &[TrackView], options: DeviceOptions) -> Vec<String> {
+            self.reconcile_counting(tracks, options).1
+        }
+
+        /// Push `tracks`, whose files are in `Contents` already, returning how many of the
+        /// device's tracks that updated, and the warnings.
+        fn reconcile_counting(
+            &self,
+            tracks: &[TrackView],
+            options: DeviceOptions,
+        ) -> (u32, Vec<String>) {
             let warnings = SyncWarnings::new();
-            reconcile_device_db(tracks, &self.0, options, &|_| {}, &warnings).unwrap();
-            warnings.into_vec()
+            let mut device = Device::open_or_new(&self.0).unwrap();
+            for track in tracks {
+                device.record(&track.files[0].file_path, &track.id);
+            }
+            let updated = device
+                .reconcile(tracks, options, &|_| {}, &warnings)
+                .unwrap();
+            (updated, warnings.into_vec())
         }
 
         fn tracks(&self) -> Vec<Track> {
@@ -601,7 +801,7 @@ mod tests {
         }
     }
 
-    impl Drop for Device {
+    impl Drop for Usb {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -609,6 +809,7 @@ mod tests {
 
     fn track(file_name: &str) -> TrackView {
         TrackView {
+            id: format!("id-{file_name}"),
             title: file_name.to_owned(),
             files: vec![TrackFileView {
                 file_path: file_name.to_owned(),
@@ -621,7 +822,7 @@ mod tests {
 
     #[test]
     fn embedded_covers_become_device_artwork() {
-        let device = Device::new();
+        let device = Usb::new();
         device.audio("a.wav", true);
         device.audio("b.wav", true);
         device.audio("plain.wav", false);
@@ -670,32 +871,35 @@ mod tests {
     }
 
     #[test]
-    fn a_second_push_updates_and_removes() {
-        let device = Device::new();
+    fn a_second_push_updates() {
+        let device = Usb::new();
         device.audio("a.wav", false);
         device.audio("b.wav", false);
 
         let mut a = track("a.wav");
         a.tempo = 128.337;
         a.tags = vec!["peak".to_owned(), "vocal".to_owned()];
-        assert_eq!(
-            device.reconcile(&[a.clone(), track("b.wav")], QUIET),
-            Vec::<String>::new()
-        );
+        let tracks = [a.clone(), track("b.wav")];
+        assert_eq!(device.reconcile(&tracks, QUIET), Vec::<String>::new());
         let first = device.tracks();
         assert_eq!(first.len(), 2);
         let a_id = first.iter().find(|t| t.filename == "a.wav").unwrap().id;
 
-        // Edit a, drop b.
+        assert_eq!(device.reconcile_counting(&tracks, QUIET).0, 0);
+
         a.title = "Renamed".to_owned();
         a.rating = 4;
         a.color = 3;
         a.tags = vec!["vocal".to_owned(), "closer".to_owned()];
-        assert_eq!(device.reconcile(&[a], QUIET), Vec::<String>::new());
+        let tracks = [a, track("b.wav")];
+        assert_eq!(
+            device.reconcile_counting(&tracks, QUIET),
+            (1, Vec::<String>::new())
+        );
 
         let second = device.tracks();
-        assert_eq!(second.len(), 1);
-        let current = &second[0];
+        assert_eq!(second.len(), 2);
+        let current = second.iter().find(|t| t.filename == "a.wav").unwrap();
         // The track is the same one, so playlists and history that name it still do.
         assert_eq!(current.id, a_id);
         assert_eq!(current.title, "Renamed");
@@ -711,14 +915,23 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["closer", "vocal"]);
+
+        // A change of tags alone counts as an update too.
+        let mut retagged = tracks[0].clone();
+        retagged.tags.pop();
+        assert_eq!(
+            device.reconcile_counting(&[retagged], QUIET),
+            (1, Vec::<String>::new())
+        );
     }
 
     #[test]
     fn what_pino_did_not_export_survives_a_push() {
-        let device = Device::new();
+        let device = Usb::new();
         device.audio("a.wav", false);
+        let a = track("a.wav");
         assert_eq!(
-            device.reconcile(&[track("a.wav")], QUIET),
+            device.reconcile(std::slice::from_ref(&a), QUIET),
             Vec::<String>::new()
         );
 
@@ -743,12 +956,13 @@ mod tests {
             foreign.id
         };
 
-        // Pushing an empty library removes pino's track only.
+        // A push from a library that no longer has pino's track changes none of it, and leaves
+        // that track on the device too.
         assert_eq!(device.reconcile(&[], QUIET), Vec::<String>::new());
 
-        let tracks = device.tracks();
-        assert_eq!(tracks.len(), 1);
-        assert_eq!(tracks[0].title, "Foreign");
+        let mut titles: Vec<_> = device.tracks().into_iter().map(|t| t.title).collect();
+        titles.sort();
+        assert_eq!(titles, ["Foreign", "a.wav"]);
 
         let mut export = Export::open(&device.0).unwrap();
         let playlists = export.playlists().unwrap();
@@ -758,6 +972,105 @@ mod tests {
             [foreign_id]
         );
         assert_eq!(export.setting(quantize).unwrap(), Some(off));
+
+        // The device still knows the track is pino's, and only that one.
+        let mut opened = Device::open(&device.0).unwrap().unwrap();
+        let missing = opened.missing_from(&HashSet::new()).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, a.id);
+    }
+
+    #[test]
+    fn the_export_hands_back_what_was_pushed() {
+        let device = Usb::new();
+        device.audio("a.wav", false);
+        let pushed = TrackView {
+            title: "Tïtle 日本語".to_owned(),
+            artist: "Artist".to_owned(),
+            album: "Album".to_owned(),
+            genre: "Genre".to_owned(),
+            composer: "Composer".to_owned(),
+            label: "Label".to_owned(),
+            remixer: "Remixer".to_owned(),
+            key: "Amin".to_owned(),
+            comment: "A comment".to_owned(),
+            isrc: "GBAYE0601498".to_owned(),
+            lyricist: "Lyricist".to_owned(),
+            mix_name: "Extended".to_owned(),
+            release_date: "2024-01-15".to_owned(),
+            duration_secs: 321,
+            tempo: 128.25,
+            year: 2024,
+            track_number: 7,
+            disc_number: 2,
+            rating: 4,
+            color: 3,
+            tags: vec!["peak".to_owned(), "two words".to_owned()],
+            ..track("a.wav")
+        };
+        assert_eq!(
+            device.reconcile(std::slice::from_ref(&pushed), QUIET),
+            Vec::<String>::new()
+        );
+
+        let mut opened = Device::open(&device.0).unwrap().unwrap();
+        let mut missing = opened.missing_from(&HashSet::new()).unwrap();
+        let pulled = missing.remove(0);
+        assert_eq!(pulled.audio_file, device.0.join("Contents/a.wav"));
+        let mut metadata = pulled.metadata.unwrap();
+        metadata.tags.sort();
+        // The export knows nothing of the library's own files.
+        assert_eq!(
+            metadata,
+            TrackView {
+                files: Vec::new(),
+                ..pushed
+            }
+        );
+    }
+
+    #[test]
+    fn a_track_another_library_pushed_takes_this_librarys_id() {
+        let device = Usb::new();
+        for name in ["a.wav", "b.wav", "c.wav"] {
+            device.audio(name, false);
+        }
+        let described = |name: &str, id: &str, title: &str| TrackView {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            artist: "Artist".to_owned(),
+            duration_secs: 200,
+            ..track(name)
+        };
+        let theirs = [
+            described("a.wav", "their-a", "One"),
+            described("b.wav", "their-b", "Two"),
+            described("c.wav", "shared", "Three"),
+        ];
+        assert_eq!(device.reconcile(&theirs, QUIET), Vec::<String>::new());
+
+        // This library has the first track under its own id, the third under the same one, and
+        // two tracks that could each be the second.
+        let ours = [
+            described("x.wav", "our-a", "one"),
+            described("y.wav", "shared", "Three"),
+            described("z.wav", "our-b1", "Two"),
+            described("w.wav", "our-b2", "Two"),
+        ];
+        let mut opened = Device::open(&device.0).unwrap().unwrap();
+        opened.adopt_local_ids(&ours);
+        let mut ids: Vec<_> = opened.track_ids().into_iter().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["our-a", "shared", "their-b"]);
+    }
+
+    #[test]
+    fn a_device_pino_never_pushed_to_is_unknown() {
+        let device = Usb::new();
+        assert!(Device::open(&device.0).unwrap().is_none());
+        // Looking wrote nothing.
+        assert!(!device.0.join("PIONEER").exists());
+        assert!(!device.0.join("pino").exists());
     }
 
     #[test]
@@ -766,7 +1079,7 @@ mod tests {
             eprintln!("ffmpeg not found; skipping");
             return;
         }
-        let device = Device::new();
+        let device = Usb::new();
         device.audio("a.wav", false);
         let options = DeviceOptions {
             analyze: true,

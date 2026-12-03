@@ -7,10 +7,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use super::device::{DeviceOptions, reconcile_device_db};
+use super::device::{Device, DeviceOptions};
 use super::{
-    SyncError, SyncProgress, SyncWarnings, converted_dir, device_relative_path, file_stem_string,
-    find_file_in_formats, reconcile_remote_track_ids, remote_db_dir, unique_path_batch,
+    SyncError, SyncProgress, SyncWarnings, converted_dir, file_stem_string, find_file_in_formats,
+    unique_path_batch,
 };
 use crate::bridge::TrackView;
 use crate::ffmpeg;
@@ -81,13 +81,13 @@ struct ConvertJob<'a> {
 
 /// Synchronize local library to a remote destination (additive-only).
 ///
-/// Runs in six phases:
-/// 1. **Metadata update** — push local metadata changes to tracks already on the remote.
-/// 2. **Converting files** — parallel conversion for tracks without a matching format.
-/// 3. **Copying files** — sequential copy to destination + register in remote DB.
-/// 4. **Analysing tracks** — waveforms for tracks the device export has no analysis for.
-/// 5. **Resizing cover art** — device artwork from the covers embedded in the new tracks.
-/// 6. **Writing database** — bring the device's Rekordbox export in line with the remote DB.
+/// Runs in five phases:
+/// 1. **Converting files** — parallel conversion for tracks without a matching format.
+/// 2. **Copying files** — sequential copy to the destination.
+/// 3. **Analysing tracks** — waveforms for tracks the device export has no analysis for.
+/// 4. **Resizing cover art** — device artwork from the covers embedded in the new tracks.
+/// 5. **Writing database** — add the new tracks to the device's Rekordbox export, and bring the
+///    metadata of the ones already there in line with the library.
 pub fn sync(
     lib: &Library,
     dest_dir: &Path,
@@ -100,43 +100,25 @@ pub fn sync(
         jobs: config.jobs,
     };
 
-    let rdb_dir = remote_db_dir(dest_dir);
-    std::fs::create_dir_all(&rdb_dir)?;
-    let remote_lib = Library::open(&rdb_dir)?;
-
     let contents_dir = dest_dir.join("Contents");
     std::fs::create_dir_all(&contents_dir)?;
 
     let local_tracks = lib.all_tracks()?;
+    let mut device = Device::open_or_new(dest_dir)?;
+    device.adopt_local_ids(&local_tracks);
 
-    reconcile_remote_track_ids(lib, &remote_lib)?;
-
-    let remote_tracks = remote_lib.all_tracks()?;
-    let remote_ids: HashSet<String> = remote_tracks.iter().map(|t| t.id.clone()).collect();
-
-    let to_sync: Vec<&TrackView> = local_tracks
-        .iter()
-        .filter(|t| !remote_ids.contains(&t.id))
-        .collect();
-
-    let updated = update_remote_metadata(&local_tracks, &remote_lib, &remote_tracks)?;
-    // The device export is written from the remote tracks, so it needs the ones just updated.
-    let remote_tracks = if updated > 0 {
-        remote_lib.all_tracks()?
-    } else {
-        remote_tracks
+    let to_sync: Vec<&TrackView> = {
+        let on_device = device.track_ids();
+        local_tracks
+            .iter()
+            .filter(|t| !on_device.contains(t.id.as_str()))
+            .collect()
     };
 
     if to_sync.is_empty() {
-        // Even with no new files, the device export may be behind: edited or removed tracks,
-        // or tracks still waiting for their analysis.
-        reconcile_device_db(
-            &remote_tracks,
-            dest_dir,
-            device_options,
-            on_progress,
-            &warnings,
-        )?;
+        // Even with no new files, the device export may be behind: edited tracks, or tracks
+        // still waiting for their analysis.
+        let updated = device.reconcile(&local_tracks, device_options, on_progress, &warnings)?;
         return Ok(SyncResult {
             synced: 0,
             converted: 0,
@@ -147,15 +129,10 @@ pub fn sync(
     }
 
     // Seed dedup map with just the bare filenames already on the remote.
-    let mut used_filenames: HashMap<String, u32> = remote_tracks
-        .iter()
-        .flat_map(|tv| tv.files.iter())
-        .filter_map(|f| {
-            device_relative_path(&f.file_path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|name| (name.to_owned(), 1u32))
-        })
+    let mut used_filenames: HashMap<String, u32> = device
+        .track_paths()
+        .filter_map(|path| path.rsplit('/').next())
+        .map(|name| (name.to_owned(), 1u32))
         .collect();
     let conv_dir = converted_dir();
     std::fs::create_dir_all(&conv_dir)?;
@@ -168,20 +145,22 @@ pub fn sync(
         &convert_ok,
         &contents_dir,
         lib,
-        &remote_lib,
+        &mut device,
         on_progress,
         &warnings,
     )?;
     skipped += copy_skipped;
+    // Saved before the slow phases, so a push that stops in them copies nothing twice.
+    device.save_manifest()?;
 
-    let remote_tracks = remote_lib.all_tracks()?;
-    reconcile_device_db(
-        &remote_tracks,
-        dest_dir,
-        device_options,
-        on_progress,
-        &warnings,
-    )?;
+    // Each converted track gained a file in the library, whose bitrate and sample rate the
+    // export needs.
+    let local_tracks = if converted > 0 {
+        lib.all_tracks()?
+    } else {
+        local_tracks
+    };
+    let updated = device.reconcile(&local_tracks, device_options, on_progress, &warnings)?;
 
     Ok(SyncResult {
         synced,
@@ -193,54 +172,6 @@ pub fn sync(
 }
 
 // ── Internals ────────────────────────────────────────────────────────────────
-
-/// Push local metadata changes to tracks already on the remote.
-fn update_remote_metadata(
-    local_tracks: &[TrackView],
-    remote_lib: &Library,
-    remote_tracks: &[TrackView],
-) -> Result<u32, SyncError> {
-    let remote_by_id: HashMap<&str, &TrackView> = remote_tracks
-        .iter()
-        .map(|tv| (tv.id.as_str(), tv))
-        .collect();
-
-    let mut updated = 0u32;
-    for local in local_tracks {
-        if let Some(remote) = remote_by_id.get(local.id.as_str())
-            && metadata_differs(local, remote)
-        {
-            remote_lib.overwrite_track_fields(&local.id, local)?;
-            updated += 1;
-        }
-    }
-    Ok(updated)
-}
-
-/// Return `true` if any metadata field differs between `local` and `remote`.
-#[allow(clippy::float_cmp)] // both sides come from the same stored value, so exact eq is intended
-fn metadata_differs(local: &TrackView, remote: &TrackView) -> bool {
-    local.title != remote.title
-        || local.artist != remote.artist
-        || local.album != remote.album
-        || local.genre != remote.genre
-        || local.composer != remote.composer
-        || local.label != remote.label
-        || local.remixer != remote.remixer
-        || local.key != remote.key
-        || local.comment != remote.comment
-        || local.isrc != remote.isrc
-        || local.lyricist != remote.lyricist
-        || local.mix_name != remote.mix_name
-        || local.release_date != remote.release_date
-        || local.tempo != remote.tempo
-        || local.year != remote.year
-        || local.track_number != remote.track_number
-        || local.disc_number != remote.disc_number
-        || local.rating != remote.rating
-        || local.color != remote.color
-        || local.tags != remote.tags
-}
 
 /// For each track to sync, pick the best source file, assign a destination filename,
 /// and determine whether a conversion is needed.
@@ -400,15 +331,13 @@ fn convert_prepared_items(
     Ok(convert_ok)
 }
 
-/// Copy (or move converted) files to the destination and register them in the remote library.
-///
 /// Returns `(synced, converted, skipped)`.
 fn copy_to_destination(
     prepared: &[PreparedItem],
     convert_ok: &[bool],
     contents_dir: &Path,
     local_lib: &Library,
-    remote_lib: &Library,
+    device: &mut Device,
     on_progress: &(dyn Fn(SyncProgress) + Sync),
     warnings: &SyncWarnings,
 ) -> Result<(u32, u32, u32), SyncError> {
@@ -435,8 +364,7 @@ fn copy_to_destination(
             match local_lib.import_file_variant(
                 &item.local_conv_path,
                 &item.track.id,
-                None,
-                item.track,
+                Some(item.track),
             ) {
                 Ok((_imported, import_warnings)) => {
                     for warning in import_warnings {
@@ -464,34 +392,7 @@ fn copy_to_destination(
             continue;
         }
 
-        // Import the copied file into the remote aoide library.
-        match remote_lib.import_file_variant(
-            &dest_path,
-            &item.track.id,
-            Some(item.dest_filename.clone()),
-            item.track,
-        ) {
-            Ok((imported, import_warnings)) => {
-                for warning in import_warnings {
-                    warnings.push(format!(
-                        "Failed to import into remote library {}: {warning}",
-                        item.dest_filename
-                    ));
-                }
-                if imported == 0 {
-                    let _ = std::fs::remove_file(&dest_path);
-                    skipped += 1;
-                    continue;
-                }
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&dest_path);
-                warnings.push(format!("Failed to import into remote library: {e}"));
-                skipped += 1;
-                continue;
-            }
-        }
-
+        device.record(&item.dest_filename, &item.track.id);
         synced += 1;
     }
 
@@ -501,6 +402,7 @@ fn copy_to_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::TrackField;
 
     fn result(synced: u32, converted: u32, skipped: u32, updated: u32) -> SyncResult {
         SyncResult {
@@ -521,23 +423,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn metadata_differs_ignores_files_and_id() {
-        let local = TrackView {
-            id: "local".to_owned(),
-            title: "Song".to_owned(),
-            tags: vec!["peak".to_owned()],
-            ..TrackView::default()
-        };
-        let mut remote = TrackView {
-            id: "remote".to_owned(),
-            files: vec![crate::bridge::TrackFileView::default()],
-            ..local.clone()
-        };
-        assert!(!metadata_differs(&local, &remote));
+    /// A temporary directory with a library of two silent WAV files, and room for a device.
+    struct Fixture {
+        dir: PathBuf,
+        lib: Library,
+        usb: PathBuf,
+    }
 
-        remote.tags.clear();
-        assert!(metadata_differs(&local, &remote));
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("pino-test-{}", uuid::Uuid::new_v4()));
+            let music = dir.join("music");
+            std::fs::create_dir_all(&music).unwrap();
+            let files: Vec<_> = ["a.wav", "b.wav"].iter().map(|n| music.join(n)).collect();
+            for file in &files {
+                std::fs::write(file, crate::library::db_tests::silent_wav()).unwrap();
+            }
+            let lib = Library::open(&dir.join("db")).unwrap();
+            lib.import_files_with_progress(&files, None).unwrap();
+            let usb = dir.join("usb");
+            Self { dir, lib, usb }
+        }
+
+        fn push(&self) -> SyncResult {
+            let config = SyncConfig {
+                supported_formats: vec![SupportedFormat::Wav],
+                convert_to: None,
+                jobs: 1,
+                analyze: false,
+            };
+            sync(&self.lib, &self.usb, &config, &|_| {}).unwrap()
+        }
+
+        fn status(&self, lib: &Library) -> (u32, u32, bool) {
+            let status = crate::sync::check_sync_status(lib, &self.usb).unwrap();
+            (status.to_push, status.to_pull, status.known_device)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn another_library_pulls_what_was_pushed() {
+        let fx = Fixture::new();
+        let edited = fx.lib.all_tracks().unwrap().remove(0);
+        for field in [
+            TrackField::Title("Song".to_owned()),
+            TrackField::Rating(4),
+            TrackField::Tags(vec!["peak".to_owned()]),
+        ] {
+            fx.lib.update_track(&edited.id, &field).unwrap();
+        }
+        assert_eq!(fx.status(&fx.lib), (2, 0, false));
+        assert_eq!(fx.push().warnings, Vec::<String>::new());
+        assert_eq!(fx.status(&fx.lib), (0, 0, true));
+        // The device carries no library database, only the export and the manifest.
+        assert!(!fx.usb.join("pino/aoide.sqlite").exists());
+        assert!(fx.usb.join("pino/device.toml").is_file());
+
+        let other = Library::open(&fx.dir.join("other-db")).unwrap();
+        assert_eq!(fx.status(&other), (0, 2, true));
+        let pulled = crate::sync::pull_from_remote(&other, &fx.usb, &|_| {}).unwrap();
+        assert_eq!((pulled.pulled, pulled.warnings), (2, Vec::new()));
+        assert_eq!(fx.status(&other), (0, 0, true));
+
+        // The tracks arrive under the ids they have in the library that pushed them, with the
+        // metadata that library gave them.
+        let mut ours = fx.lib.all_tracks().unwrap();
+        let mut theirs = other.all_tracks().unwrap();
+        ours.sort_by(|a, b| a.id.cmp(&b.id));
+        theirs.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(ours.len(), theirs.len());
+        for (ours, theirs) in ours.iter().zip(&theirs) {
+            assert_eq!(
+                (&theirs.id, &theirs.title, theirs.rating, &theirs.tags),
+                (&ours.id, &ours.title, ours.rating, &ours.tags)
+            );
+        }
+        assert!(theirs.iter().any(|t| t.title == "Song" && t.rating == 4));
     }
 
     #[test]
@@ -579,9 +546,9 @@ mod tests {
         assert_eq!(second.warnings, Vec::<String>::new());
 
         // An edit made between two pushes reaches the export with the push that follows it.
-        let mut edited = lib.all_tracks().unwrap().remove(0);
-        edited.artist = "Someone".to_owned();
-        lib.overwrite_track_fields(&edited.id, &edited).unwrap();
+        let edited = lib.all_tracks().unwrap().remove(0);
+        lib.update_track(&edited.id, &TrackField::Artist("Someone".to_owned()))
+            .unwrap();
         let third = sync(&lib, &usb, &config, &|_| {}).unwrap();
         assert_eq!((third.synced, third.updated), (0, 1));
         let mut export = rekordlib::Export::open(&usb).unwrap();

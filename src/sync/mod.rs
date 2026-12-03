@@ -21,7 +21,8 @@ pub use push::{SyncConfig, sync};
 use crate::format::SupportedFormat;
 use crate::library::Library;
 use crate::paths;
-use std::collections::{HashMap, HashSet};
+use device::Device;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -51,7 +52,7 @@ pub enum SyncError {
     Library(String),
     Io(std::io::Error),
     Device(rekordlib::Error),
-    NoRemoteDb,
+    UnknownDevice,
     Overflow,
 }
 
@@ -61,7 +62,7 @@ impl fmt::Display for SyncError {
             Self::Library(e) => write!(f, "Library error: {e}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Device(e) => write!(f, "Device database error: {e}"),
-            Self::NoRemoteDb => write!(f, "No pino database found on this device"),
+            Self::UnknownDevice => write!(f, "Pino has not pushed to this device yet"),
             Self::Overflow => write!(f, "Numeric value exceeds supported range"),
         }
     }
@@ -105,45 +106,29 @@ pub struct SyncProgress {
 pub struct SyncStatus {
     pub to_push: u32,
     pub to_pull: u32,
-    pub has_remote_db: bool,
+    pub known_device: bool,
 }
 
 // ── Status check ─────────────────────────────────────────────────────────────
 
 /// Check sync status for a destination: how many tracks to push and pull.
 pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, SyncError> {
-    let Some(remote_lib) = open_remote_library(dest_dir)? else {
-        let local_ids: HashSet<String> = lib.track_ids()?.into_iter().collect();
+    let local_tracks = lib.all_tracks()?;
+    let Some(mut device) = Device::open(dest_dir)? else {
         return Ok(SyncStatus {
-            to_push: u32::try_from(local_ids.len())?,
+            to_push: u32::try_from(local_tracks.len())?,
             to_pull: 0,
-            has_remote_db: false,
+            known_device: false,
         });
     };
+    device.adopt_local_ids(&local_tracks);
 
-    reconcile_remote_track_ids(lib, &remote_lib)?;
-
-    let local_ids: HashSet<String> = lib.track_ids()?.into_iter().collect();
-
-    let remote_ids: HashSet<String> = remote_lib.track_ids()?.into_iter().collect();
-
-    let to_push = u32::try_from(
-        local_ids
-            .iter()
-            .filter(|id| !remote_ids.contains(*id))
-            .count(),
-    )?;
-    let to_pull = u32::try_from(
-        remote_ids
-            .iter()
-            .filter(|id| !local_ids.contains(*id))
-            .count(),
-    )?;
-
+    let local_ids: HashSet<&str> = local_tracks.iter().map(|t| t.id.as_str()).collect();
+    let device_ids = device.track_ids();
     Ok(SyncStatus {
-        to_push,
-        to_pull,
-        has_remote_db: true,
+        to_push: u32::try_from(local_ids.difference(&device_ids).count())?,
+        to_pull: u32::try_from(device_ids.difference(&local_ids).count())?,
+        known_device: true,
     })
 }
 
@@ -171,93 +156,19 @@ pub(crate) fn find_file_in_formats<'a>(
     })
 }
 
-pub(crate) fn device_relative_path(file_path: &str) -> PathBuf {
-    let path = Path::new(file_path);
-    if !path.is_absolute() {
-        return path.to_path_buf();
-    }
-
-    let mut relative = PathBuf::new();
-    let mut after_contents = false;
-    for component in path.components() {
-        if after_contents {
-            relative.push(component.as_os_str());
-        } else if component.as_os_str() == "Contents" {
-            after_contents = true;
-        }
-    }
-
-    if !relative.as_os_str().is_empty() {
-        return relative;
-    }
-
-    path.file_name().map_or_else(PathBuf::new, PathBuf::from)
-}
-
 pub(crate) fn converted_dir() -> PathBuf {
     paths::data_dir().join("converted")
 }
 
-pub(crate) fn remote_db_dir(dest_dir: &Path) -> PathBuf {
+pub(crate) fn pino_dir(dest_dir: &Path) -> PathBuf {
     dest_dir.join("pino")
-}
-
-pub(crate) fn open_remote_library(dest_dir: &Path) -> Result<Option<Library>, SyncError> {
-    let dir = remote_db_dir(dest_dir);
-    let db_file = dir.join("aoide.sqlite");
-    if !db_file.exists() {
-        return Ok(None);
-    }
-    Ok(Some(Library::open(&dir)?))
-}
-
-pub(crate) fn reconcile_remote_track_ids(
-    local_lib: &Library,
-    remote_lib: &Library,
-) -> Result<(), SyncError> {
-    let local_tracks = local_lib.all_tracks()?;
-    let remote_tracks = remote_lib.all_tracks()?;
-
-    let mut local_by_key: HashMap<String, Vec<&crate::bridge::TrackView>> = HashMap::new();
-    for local in &local_tracks {
-        if let Some(key) = track_identity_key(local) {
-            local_by_key.entry(key).or_default().push(local);
-        }
-    }
-
-    let local_ids: HashSet<&str> = local_tracks.iter().map(|track| track.id.as_str()).collect();
-    let mut adopted_ids = HashSet::new();
-
-    for remote in &remote_tracks {
-        if local_ids.contains(remote.id.as_str()) {
-            continue;
-        }
-
-        let Some(key) = track_identity_key(remote) else {
-            continue;
-        };
-        let Some(candidates) = local_by_key.get(&key) else {
-            continue;
-        };
-        if candidates.len() != 1 {
-            continue;
-        }
-
-        let local = candidates[0];
-        if !adopted_ids.insert(local.id.clone()) {
-            continue;
-        }
-
-        remote_lib.reassign_track_id(&remote.id, &local.id)?;
-    }
-
-    Ok(())
 }
 
 pub(crate) fn unique_path(path: &Path) -> PathBuf {
     unique_path_batch(path, &mut HashSet::new())
 }
 
+/// `None` if the track has too little metadata to be told apart from another by it.
 fn track_identity_key(track: &crate::bridge::TrackView) -> Option<String> {
     let normalize = |value: &str| value.trim().to_ascii_lowercase();
 
@@ -324,23 +235,6 @@ mod tests {
             format: format.to_owned(),
             ..TrackFileView::default()
         }
-    }
-
-    #[test]
-    fn device_relative_path_keeps_relative_paths() {
-        assert_eq!(device_relative_path("a.mp3"), Path::new("a.mp3"));
-        assert_eq!(device_relative_path("sub/a.mp3"), Path::new("sub/a.mp3"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn device_relative_path_strips_up_to_contents() {
-        assert_eq!(
-            device_relative_path("/media/usb/Contents/sub/a.mp3"),
-            Path::new("sub/a.mp3")
-        );
-        // Without a `Contents` component only the filename is kept.
-        assert_eq!(device_relative_path("/music/a.mp3"), Path::new("a.mp3"));
     }
 
     #[test]

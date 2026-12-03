@@ -45,7 +45,6 @@ use crate::bridge::{self, TrackField, TrackView};
 struct ImportRequest {
     source_path: std::path::PathBuf,
     track_id: String,
-    stored_path: Option<String>,
     metadata: Option<TrackView>,
 }
 
@@ -179,7 +178,7 @@ impl Library {
         Ok(group_track_views(entities.iter().map(bridge::flatten)))
     }
 
-    /// Return entity UIDs of every track as strings.
+    #[cfg(test)]
     pub fn track_ids(&self) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
@@ -278,7 +277,6 @@ impl Library {
             .map(|path| ImportRequest {
                 source_path: path.clone(),
                 track_id: uuid::Uuid::new_v4().to_string(),
-                stored_path: None,
                 metadata: None,
             })
             .collect();
@@ -286,20 +284,19 @@ impl Library {
         self.import_requests(requests, on_progress)
     }
 
-    /// Import one audio file as another file variant of an existing logical track.
+    /// `metadata` is optional because applying it clears every field it leaves empty: a file
+    /// nothing is known about beyond its own tags must keep them.
     pub fn import_file_variant(
         &self,
         source_path: &Path,
         track_id: &str,
-        stored_path: Option<String>,
-        metadata: &TrackView,
+        metadata: Option<&TrackView>,
     ) -> Result<(u32, Vec<String>)> {
         self.import_requests(
             vec![ImportRequest {
                 source_path: source_path.to_path_buf(),
                 track_id: track_id.to_owned(),
-                stored_path,
-                metadata: Some(metadata.clone()),
+                metadata: metadata.cloned(),
             }],
             None,
         )
@@ -359,38 +356,6 @@ impl Library {
         let imported = import_summary_count(&summary);
 
         Ok((imported, warnings))
-    }
-
-    /// Overwrite all metadata fields of an existing track from a [`TrackView`].
-    ///
-    /// Loads the entity once, applies every field, validates, and writes back in one operation.
-    pub fn overwrite_track_fields(&self, track_id: &str, view: &TrackView) -> Result<()> {
-        let mut entities = self.entities_of_track(track_id, "search tracks for overwrite")?;
-        if entities.is_empty() {
-            return Err(anyhow!("track not found: {track_id}"));
-        }
-
-        for entity in &mut entities {
-            bridge::apply_view(&mut entity.body.track, view);
-        }
-        self.update_entities(&entities, "replace tracks after overwrite")?;
-
-        self.export_track_metadata_best_effort(track_id);
-        Ok(())
-    }
-
-    /// Reassign logical track ID for every file variant in a grouped track.
-    pub fn reassign_track_id(&self, current_track_id: &str, new_track_id: &str) -> Result<()> {
-        if current_track_id == new_track_id {
-            return Ok(());
-        }
-
-        let mut entities =
-            self.entities_of_track(current_track_id, "search tracks for ID reassignment")?;
-        for entity in &mut entities {
-            bridge::set_track_id(&mut entity.body.track, new_track_id);
-        }
-        self.update_entities(&entities, "reassign logical track IDs")
     }
 
     /// Write updated metadata back into the audio file tags, logging instead of failing: the
@@ -582,10 +547,7 @@ fn process_single_import(
             return ImportOutcome::Warning(format!("{}: {e}", request.source_path.display()));
         }
     };
-    let stored_path = request
-        .stored_path
-        .clone()
-        .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
+    let stored_path = canonical.to_string_lossy().into_owned();
 
     if existing_paths.contains(&stored_path) {
         return ImportOutcome::Skipped;
