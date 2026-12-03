@@ -181,6 +181,12 @@ impl SyncDialog {
         self.pushing || self.pulling || self.removing
     }
 
+    /// Something is writing to the device. Saving the settings counts: it opens the export on
+    /// its own, and of two copies of an export saved in turn the second undoes the first.
+    fn device_locked(&self) -> bool {
+        self.is_busy() || self.saving_settings
+    }
+
     /// Tell the dialog what the library holds, to count the tracks a push would convert.
     pub fn set_tracks(&mut self, tracks: &[TrackView], cx: &mut Context<Self>) {
         self.track_formats = tracks
@@ -700,7 +706,7 @@ impl SyncDialog {
                 Button::new("push")
                     .primary()
                     .label(push_label)
-                    .disabled(busy)
+                    .disabled(self.device_locked())
                     .on_click(cx.listener(|dialog, _: &ClickEvent, _, cx| {
                         dialog.push_clicked(cx);
                     })),
@@ -818,7 +824,7 @@ impl SyncDialog {
                         } else {
                             "Pull from device"
                         })
-                        .disabled(self.is_busy())
+                        .disabled(self.device_locked())
                         .on_click(cx.listener(|dialog, _: &ClickEvent, _, cx| dialog.pull(cx))),
                 )
             })
@@ -836,7 +842,7 @@ impl SyncDialog {
                         Button::new("remove")
                             .when(self.confirm_remove, Button::danger)
                             .label(label)
-                            .disabled(self.is_busy())
+                            .disabled(self.device_locked())
                             .on_click(cx.listener(|dialog, _: &ClickEvent, _, cx| {
                                 dialog.remove_clicked(cx);
                             })),
@@ -883,7 +889,7 @@ impl SyncDialog {
 
         let dialog = cx.entity();
         let pending = self.pending_settings.len();
-        let locked = self.is_busy() || self.saving_settings;
+        let locked = self.device_locked();
         v_flex()
             .gap_3()
             .when(new_export, |this| {
