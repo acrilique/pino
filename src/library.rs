@@ -14,7 +14,7 @@
 //! dedicated tokio runtime.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -677,12 +677,17 @@ fn process_single_import(
 }
 
 fn group_track_views(flattened: impl IntoIterator<Item = TrackView>) -> Vec<TrackView> {
-    let mut grouped: HashMap<String, Vec<TrackView>> = HashMap::new();
+    let mut by_id: HashMap<String, TrackView> = HashMap::new();
     for track in flattened {
-        grouped.entry(track.id.clone()).or_default().push(track);
+        match by_id.entry(track.id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(track);
+            }
+            Entry::Occupied(mut entry) => add_variant(entry.get_mut(), track),
+        }
     }
 
-    let mut grouped: Vec<_> = grouped.into_values().map(merge_track_group).collect();
+    let mut grouped: Vec<_> = by_id.into_values().collect();
     grouped.sort_by(|left, right| {
         left.artist
             .cmp(&right.artist)
@@ -693,58 +698,20 @@ fn group_track_views(flattened: impl IntoIterator<Item = TrackView>) -> Vec<Trac
     grouped
 }
 
-fn merge_track_group(mut group: Vec<TrackView>) -> TrackView {
-    let best_index = group
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, track)| track_richness(track))
-        .map_or(0, |(index, _)| index);
-
-    let mut merged = group.swap_remove(best_index);
-
-    for mut track in group {
-        if merged.added_at.is_empty()
-            || (!track.added_at.is_empty() && track.added_at < merged.added_at)
-        {
-            merged.added_at = std::mem::take(&mut track.added_at);
-        }
-        merged.files.extend(track.files);
+/// Only the files and the date are taken from `variant`. Its metadata is that of the track
+/// already: an edit goes to every file of a track, and a file that joins one is given the
+/// track's metadata.
+fn add_variant(track: &mut TrackView, variant: TrackView) {
+    if track.added_at.is_empty()
+        || (!variant.added_at.is_empty() && variant.added_at < track.added_at)
+    {
+        track.added_at = variant.added_at;
     }
-
-    let mut seen_paths = HashSet::new();
-    merged
-        .files
-        .retain(|file| seen_paths.insert(file.file_path.clone()));
-    merged
-}
-
-fn track_richness(track: &TrackView) -> usize {
-    [
-        !track.title.is_empty(),
-        !track.artist.is_empty(),
-        !track.album.is_empty(),
-        !track.genre.is_empty(),
-        !track.composer.is_empty(),
-        !track.label.is_empty(),
-        !track.remixer.is_empty(),
-        !track.key.is_empty(),
-        !track.comment.is_empty(),
-        !track.isrc.is_empty(),
-        !track.lyricist.is_empty(),
-        !track.mix_name.is_empty(),
-        !track.release_date.is_empty(),
-        !track.artwork_path.is_empty(),
-        track.duration_secs > 0,
-        track.tempo > 0.0,
-        track.year > 0,
-        track.track_number > 0,
-        track.disc_number > 0,
-        track.rating > 0,
-        track.color > 0,
-    ]
-    .into_iter()
-    .filter(|present| *present)
-    .count()
+    for file in variant.files {
+        if !track.files.iter().any(|f| f.file_path == file.file_path) {
+            track.files.push(file);
+        }
+    }
 }
 
 fn append_import_summary_warnings(warnings: &mut Vec<String>, summary: &ReplaceSummary) {
@@ -816,14 +783,14 @@ mod tests {
     #[test]
     fn variants_of_one_track_are_merged() {
         let grouped = group_track_views([
-            variant("a", "", "/a.flac", "2024-02-01T00:00:00+00:00"),
+            variant("a", "Song", "/a.flac", "2024-02-01T00:00:00+00:00"),
             variant("a", "Song", "/a.mp3", "2024-01-01T00:00:00+00:00"),
             variant("a", "Song", "/a.mp3", "2024-03-01T00:00:00+00:00"),
         ]);
 
         assert_eq!(grouped.len(), 1);
         let merged = &grouped[0];
-        // Metadata comes from the richest variant, the date from the oldest one.
+        // The date is that of the oldest file.
         assert_eq!(merged.title, "Song");
         assert_eq!(merged.added_at, "2024-01-01T00:00:00+00:00");
         // Duplicate paths collapse into one file.
