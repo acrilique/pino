@@ -24,7 +24,7 @@ use rekordlib::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The tag category pino's tags live under on the device.
 const TAG_CATEGORY: &str = "My Tags";
@@ -420,7 +420,7 @@ impl<'a> Device<'a> {
         mut self,
         ids: &HashSet<String>,
         warnings: &SyncWarnings,
-    ) -> Result<u32, SyncError> {
+    ) -> Result<usize, SyncError> {
         let paths: Vec<String> = self
             .manifest
             .tracks
@@ -449,7 +449,7 @@ impl<'a> Device<'a> {
             self.manifest.tracks.remove(path);
         }
         self.manifest.save(self.dest_dir)?;
-        Ok(u32::try_from(paths.len())?)
+        Ok(paths.len())
     }
 
     /// Only the tracks both the manifest and `local_tracks` have are touched. The rest of the
@@ -463,7 +463,7 @@ impl<'a> Device<'a> {
         options: DeviceOptions,
         on_progress: &(dyn Fn(SyncProgress) + Sync),
         warnings: &SyncWarnings,
-    ) -> Result<u32, SyncError> {
+    ) -> Result<usize, SyncError> {
         let dest_dir = self.dest_dir;
         let existing_by_path = by_path(&self.existing);
         let local_by_id: HashMap<&str, &TrackView> =
@@ -524,7 +524,7 @@ impl<'a> Device<'a> {
         let export = &mut self.export;
         let today = today();
         let mut tags = TagIndex::load(export)?;
-        let mut updated = 0u32;
+        let mut updated = 0usize;
 
         for (index, track) in wanted.iter().enumerate() {
             let title = &track.tv.title;
@@ -555,7 +555,7 @@ impl<'a> Device<'a> {
                 Ok(retagged) => edited |= retagged && !is_new,
                 Err(e) => warnings.push(format!("Failed to tag '{title}' in device DB: {e}")),
             }
-            updated += u32::from(edited);
+            updated += usize::from(edited);
         }
 
         export.save()?;
@@ -614,13 +614,13 @@ fn import_covers(
         .enumerate()
         .filter(|(_, track)| !existing_by_path.contains_key(track.device_path))
         .collect();
-    let total = u32::try_from(new_tracks.len()).unwrap_or(u32::MAX);
+    let total = new_tracks.len();
 
     let mut covers = HashMap::new();
     for (done, &(index, track)) in new_tracks.iter().enumerate() {
         on_progress(SyncProgress {
             phase: "Resizing cover art",
-            current: u32::try_from(done + 1).unwrap_or(u32::MAX),
+            current: done + 1,
             total,
         });
         // The library's files before the device's copy: a copy converted to WAV or AIFF has
@@ -676,8 +676,8 @@ fn analyze_tracks(
         return HashMap::new();
     };
 
-    let total = u32::try_from(tracks.len()).unwrap_or(u32::MAX);
-    let done = AtomicU32::new(0);
+    let total = tracks.len();
+    let done = AtomicUsize::new(0);
     pool.install(|| {
         tracks
             .par_iter()
@@ -879,7 +879,7 @@ mod tests {
             &self,
             tracks: &[TrackView],
             options: DeviceOptions,
-        ) -> (u32, Vec<String>) {
+        ) -> (usize, Vec<String>) {
             let warnings = SyncWarnings::new();
             let mut device = Device::open_or_new(&self.0).unwrap();
             for track in tracks {

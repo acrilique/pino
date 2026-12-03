@@ -333,8 +333,8 @@ impl Library {
     pub fn import_files_with_progress(
         &self,
         paths: &[std::path::PathBuf],
-        on_progress: Option<&(dyn Fn(u32, u32) + Sync)>,
-    ) -> Result<(u32, Vec<String>)> {
+        on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+    ) -> Result<(usize, Vec<String>)> {
         let requests = paths
             .iter()
             .map(|path| ImportRequest {
@@ -349,7 +349,10 @@ impl Library {
 
     /// Takes them all at once because every import reads the whole library, to skip the files
     /// it already has: one call per file makes a large pull or push quadratic.
-    pub fn import_file_variants(&self, requests: Vec<ImportRequest>) -> Result<(u32, Vec<String>)> {
+    pub fn import_file_variants(
+        &self,
+        requests: Vec<ImportRequest>,
+    ) -> Result<(usize, Vec<String>)> {
         if requests.is_empty() {
             return Ok((0, Vec::new()));
         }
@@ -359,8 +362,8 @@ impl Library {
     fn import_requests(
         &self,
         requests: Vec<ImportRequest>,
-        on_progress: Option<&(dyn Fn(u32, u32) + Sync)>,
-    ) -> Result<(u32, Vec<String>)> {
+        on_progress: Option<&(dyn Fn(usize, usize) + Sync)>,
+    ) -> Result<(usize, Vec<String>)> {
         use aoide::media_file::io::import::ImportTrackConfig;
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -378,8 +381,8 @@ impl Library {
         // Load all existing content paths once to avoid O(n) full-table scans.
         let existing_paths = self.existing_content_paths()?;
 
-        let total = u32::try_from(requests.len()).unwrap_or(u32::MAX);
-        let processed = std::sync::atomic::AtomicU32::new(0);
+        let total = requests.len();
+        let processed = std::sync::atomic::AtomicUsize::new(0);
 
         // Read metadata in parallel across all available cores.
         let results: Vec<_> = requests
@@ -712,9 +715,8 @@ fn append_import_summary_warnings(warnings: &mut Vec<String>, summary: &ReplaceS
     }));
 }
 
-fn import_summary_count(summary: &ReplaceSummary) -> u32 {
-    let imported = summary.created.len() + summary.updated.len() + summary.unchanged.len();
-    u32::try_from(imported).unwrap_or(u32::MAX)
+fn import_summary_count(summary: &ReplaceSummary) -> usize {
+    summary.created.len() + summary.updated.len() + summary.unchanged.len()
 }
 
 /// Build an aoide phrase filter from a search query string.

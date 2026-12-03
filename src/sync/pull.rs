@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// Pull result including count plus any warnings.
 pub struct PullResult {
-    pub pulled: u32,
+    pub pulled: usize,
     pub warnings: Vec<String>,
 }
 
@@ -54,13 +54,13 @@ pub fn pull_from_remote(
     std::fs::create_dir_all(&import_dir)?;
 
     let warnings = SyncWarnings::new();
-    let total = u32::try_from(to_pull.len())?;
+    let total = to_pull.len();
     let mut copied = Vec::new();
 
     for (i, track) in to_pull.iter().enumerate() {
         on_progress(SyncProgress {
             phase: "Pulling from device",
-            current: u32::try_from(i + 1)?,
+            current: i + 1,
             total,
         });
 
@@ -121,7 +121,7 @@ pub fn pull_from_remote(
     }
 
     Ok(PullResult {
-        pulled: u32::try_from(pulled.len())?,
+        pulled: pulled.len(),
         warnings: warnings.into_vec(),
     })
 }

@@ -19,7 +19,7 @@ use crate::library::{ImportRequest, Library};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
 // ── Public types ─────────────────────────────────────────────────────────────
@@ -34,10 +34,10 @@ pub struct SyncConfig {
 }
 
 pub struct SyncResult {
-    pub synced: u32,
-    pub converted: u32,
-    pub skipped: u32,
-    pub updated: u32,
+    pub synced: usize,
+    pub converted: usize,
+    pub skipped: usize,
+    pub updated: usize,
     pub warnings: Vec<String>,
 }
 
@@ -138,7 +138,7 @@ pub fn sync(
         &mut device,
         on_progress,
         &warnings,
-    )?;
+    );
     skipped += copy_skipped;
     // Saved before the slow phases, so a push that stops in them copies nothing twice.
     device.save_manifest()?;
@@ -171,9 +171,9 @@ fn prepare_sync_items<'a>(
     taken_filenames: &mut HashSet<String>,
     conv_dir: &Path,
     warnings: &SyncWarnings,
-) -> (Vec<PreparedItem<'a>>, u32) {
+) -> (Vec<PreparedItem<'a>>, usize) {
     let mut prepared: Vec<PreparedItem> = Vec::new();
-    let mut skipped = 0u32;
+    let mut skipped = 0usize;
     let mut claimed_conv_paths: HashSet<PathBuf> = HashSet::new();
 
     for tv in to_sync {
@@ -254,13 +254,12 @@ fn convert_prepared_items(
     if total == 0 {
         return Ok(vec![false; prepared.len()]);
     }
-    let total = u32::try_from(total)?;
     // A pool of its own, since the number of ffmpeg processes at once is the user's choice.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(jobs.max(1))
         .build()
         .map_err(std::io::Error::other)?;
-    let done = AtomicU32::new(0);
+    let done = AtomicUsize::new(0);
 
     Ok(pool.install(|| {
         prepared
@@ -295,11 +294,11 @@ fn copy_to_destination(
     device: &mut Device,
     on_progress: &(dyn Fn(SyncProgress) + Sync),
     warnings: &SyncWarnings,
-) -> Result<(u32, u32, u32), SyncError> {
-    let copy_total = u32::try_from(prepared.len())?;
-    let mut synced = 0u32;
-    let mut converted = 0u32;
-    let mut skipped = 0u32;
+) -> (usize, usize, usize) {
+    let copy_total = prepared.len();
+    let mut synced = 0usize;
+    let mut converted = 0usize;
+    let mut skipped = 0usize;
 
     // All at once rather than each before its copy: see `import_file_variants`.
     let converted_files = prepared
@@ -324,7 +323,7 @@ fn copy_to_destination(
     for (i, item) in prepared.iter().enumerate() {
         on_progress(SyncProgress {
             phase: "Copying files",
-            current: u32::try_from(i + 1)?,
+            current: i + 1,
             total: copy_total,
         });
 
@@ -352,7 +351,7 @@ fn copy_to_destination(
         synced += 1;
     }
 
-    Ok((synced, converted, skipped))
+    (synced, converted, skipped)
 }
 
 #[cfg(test)]
@@ -360,7 +359,7 @@ mod tests {
     use super::*;
     use crate::bridge::TrackField;
 
-    fn result(synced: u32, converted: u32, skipped: u32, updated: u32) -> SyncResult {
+    fn result(synced: usize, converted: usize, skipped: usize, updated: usize) -> SyncResult {
         SyncResult {
             synced,
             converted,
@@ -411,12 +410,12 @@ mod tests {
             sync(&self.lib, &self.usb, &config, &|_| {}).unwrap()
         }
 
-        fn status(&self, lib: &Library) -> (u32, u32, bool) {
+        fn status(&self, lib: &Library) -> (usize, usize, bool) {
             let status = crate::sync::check_sync_status(lib, &self.usb).unwrap();
             (status.to_push, status.to_pull, status.known_device)
         }
 
-        fn removed(&self, lib: &Library) -> u32 {
+        fn removed(&self, lib: &Library) -> usize {
             crate::sync::check_sync_status(lib, &self.usb)
                 .unwrap()
                 .removed

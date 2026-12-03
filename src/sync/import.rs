@@ -39,7 +39,7 @@ fn find_audio_files(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()>
 
 /// Import result including count plus any warnings.
 pub struct ImportResult {
-    pub imported: u32,
+    pub imported: usize,
     pub warnings: Vec<String>,
 }
 
@@ -51,7 +51,7 @@ fn import_tracks(
 ) -> ImportResult {
     paths.sort();
 
-    let progress_cb = |current: u32, total: u32| {
+    let progress_cb = |current: usize, total: usize| {
         on_progress(SyncProgress {
             phase: "Importing tracks",
             current,

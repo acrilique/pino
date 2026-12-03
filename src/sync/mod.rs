@@ -55,7 +55,6 @@ pub enum SyncError {
     Io(std::io::Error),
     Device(rekordlib::Error),
     UnknownDevice,
-    Overflow,
 }
 
 impl fmt::Display for SyncError {
@@ -65,7 +64,6 @@ impl fmt::Display for SyncError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Device(e) => write!(f, "Device database error: {e}"),
             Self::UnknownDevice => write!(f, "Pino has not pushed to this device yet"),
-            Self::Overflow => write!(f, "Numeric value exceeds supported range"),
         }
     }
 }
@@ -88,28 +86,22 @@ impl From<rekordlib::Error> for SyncError {
     }
 }
 
-impl From<std::num::TryFromIntError> for SyncError {
-    fn from(_: std::num::TryFromIntError) -> Self {
-        Self::Overflow
-    }
-}
-
 // ── Shared types ─────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 pub struct SyncProgress {
     pub phase: &'static str,
-    pub current: u32,
-    pub total: u32,
+    pub current: usize,
+    pub total: usize,
 }
 
 /// Counts of tracks that need pushing (local-only) and pulling (remote-only).
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct SyncStatus {
-    pub to_push: u32,
-    pub to_pull: u32,
+    pub to_push: usize,
+    pub to_pull: usize,
     /// Tracks on the device that were removed from the library. They are not pulled.
-    pub removed: u32,
+    pub removed: usize,
     pub known_device: bool,
 }
 
@@ -120,7 +112,7 @@ pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, S
     let local_tracks = lib.all_tracks()?;
     let Some(mut device) = Device::open(dest_dir)? else {
         return Ok(SyncStatus {
-            to_push: u32::try_from(local_tracks.len())?,
+            to_push: local_tracks.len(),
             to_pull: 0,
             removed: 0,
             known_device: false,
@@ -136,9 +128,9 @@ pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, S
         .filter(|id| removed_ids.contains(**id))
         .count();
     Ok(SyncStatus {
-        to_push: u32::try_from(local_ids.difference(&device_ids).count())?,
-        to_pull: u32::try_from(device_only().count() - removed)?,
-        removed: u32::try_from(removed)?,
+        to_push: local_ids.difference(&device_ids).count(),
+        to_pull: device_only().count() - removed,
+        removed,
         known_device: true,
     })
 }

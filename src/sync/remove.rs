@@ -13,7 +13,7 @@ use crate::library::Library;
 use std::path::Path;
 
 pub struct RemoveResult {
-    pub removed: u32,
+    pub removed: usize,
     pub warnings: Vec<String>,
 }
 
