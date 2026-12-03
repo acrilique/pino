@@ -15,7 +15,7 @@ use super::{
 use crate::bridge::TrackView;
 use crate::ffmpeg;
 use crate::format::SupportedFormat;
-use crate::library::Library;
+use crate::library::{ImportRequest, Library};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -344,6 +344,26 @@ fn copy_to_destination(
     let mut converted = 0u32;
     let mut skipped = 0u32;
 
+    // All at once rather than each before its copy: see `import_file_variants`.
+    let converted_files = prepared
+        .iter()
+        .zip(convert_ok)
+        .filter(|(item, ok)| item.needs_conversion && **ok)
+        .map(|(item, _)| ImportRequest {
+            source_path: item.local_conv_path.clone(),
+            track_id: item.track.id.clone(),
+            metadata: Some(item.track.clone()),
+        })
+        .collect();
+    match local_lib.import_file_variants(converted_files) {
+        Ok((_, import_warnings)) => {
+            for warning in import_warnings {
+                warnings.push(format!("Failed to register converted file {warning}"));
+            }
+        }
+        Err(e) => warnings.push(format!("Failed to register converted files: {e}")),
+    }
+
     for (i, item) in prepared.iter().enumerate() {
         on_progress(SyncProgress {
             phase: "Copying files",
@@ -357,25 +377,6 @@ fn copy_to_destination(
             if !convert_ok[i] {
                 skipped += 1;
                 continue;
-            }
-
-            match local_lib.import_file_variant(
-                &item.local_conv_path,
-                &item.track.id,
-                Some(item.track),
-            ) {
-                Ok((_imported, import_warnings)) => {
-                    for warning in import_warnings {
-                        warnings.push(format!(
-                            "Failed to register converted local file {}: {warning}",
-                            item.local_conv_path.display()
-                        ));
-                    }
-                }
-                Err(e) => warnings.push(format!(
-                    "Failed to register converted local file {}: {e}",
-                    item.local_conv_path.display()
-                )),
             }
 
             if let Err(e) = std::fs::copy(&item.local_conv_path, &dest_path) {
@@ -520,6 +521,32 @@ mod tests {
             fx.device_paths(),
             ["/Contents/a.wav", "/Contents/a_2.wav", "/Contents/b.wav"]
         );
+    }
+
+    #[test]
+    fn converted_files_join_their_tracks() {
+        if !ffmpeg::check_available() {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let fx = Fixture::new();
+        let config = SyncConfig {
+            supported_formats: vec![SupportedFormat::Flac],
+            convert_to: Some(SupportedFormat::Flac),
+            jobs: 2,
+            analyze: false,
+        };
+        let result = sync(&fx.lib, &fx.usb, &config, &|_| {}).unwrap();
+        assert_eq!(result.warnings, Vec::<String>::new());
+        assert_eq!((result.synced, result.converted), (2, 2));
+
+        let tracks = fx.lib.all_tracks().unwrap();
+        assert_eq!(tracks.len(), 2);
+        for track in &tracks {
+            let mut formats: Vec<_> = track.files.iter().map(|f| f.format.as_str()).collect();
+            formats.sort_unstable();
+            assert_eq!(formats, ["flac", "wav"]);
+        }
     }
 
     #[test]

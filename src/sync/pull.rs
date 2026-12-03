@@ -9,10 +9,10 @@
 
 use super::device::Device;
 use super::{SyncError, SyncProgress, SyncWarnings, unique_path};
-use crate::library::Library;
+use crate::library::{ImportRequest, Library};
 use crate::paths;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Pull result including count plus any warnings.
 pub struct PullResult {
@@ -55,7 +55,7 @@ pub fn pull_from_remote(
 
     let warnings = SyncWarnings::new();
     let total = u32::try_from(to_pull.len())?;
-    let mut pulled = HashSet::new();
+    let mut copied = Vec::new();
 
     for (i, track) in to_pull.iter().enumerate() {
         on_progress(SyncProgress {
@@ -87,22 +87,43 @@ pub fn pull_from_remote(
             warnings.push(format!("Copy failed: {e}"));
             continue;
         }
+        copied.push((dest, track));
+    }
 
-        match lib.import_file_variant(&dest, &track.id, track.metadata.as_ref()) {
-            Ok((imported, import_warnings)) => {
-                for warning in import_warnings {
-                    warnings.push(warning);
-                }
-                if imported > 0 {
-                    pulled.insert(track.id.as_str());
-                } else {
-                    let _ = std::fs::remove_file(&dest);
-                }
+    let requests = copied
+        .iter()
+        .map(|(dest, track)| ImportRequest {
+            source_path: dest.clone(),
+            track_id: track.id.clone(),
+            metadata: track.metadata.clone(),
+        })
+        .collect();
+    match lib.import_file_variants(requests) {
+        Ok((_, import_warnings)) => {
+            for warning in import_warnings {
+                warnings.push(warning);
             }
-            Err(e) => {
-                let _ = std::fs::remove_file(&dest);
-                warnings.push(format!("Failed to import pulled file: {e}"));
-            }
+        }
+        Err(e) => warnings.push(format!("Failed to import pulled files: {e}")),
+    }
+
+    // The import does not say which files it took, and a copy the library did not take would
+    // stay behind for good.
+    let in_library: HashSet<PathBuf> = lib
+        .all_tracks()?
+        .into_iter()
+        .flat_map(|track| track.files)
+        .map(|file| PathBuf::from(file.file_path))
+        .collect();
+    let mut pulled = HashSet::new();
+    for (dest, track) in &copied {
+        if dest
+            .canonicalize()
+            .is_ok_and(|path| in_library.contains(&path))
+        {
+            pulled.insert(track.id.as_str());
+        } else {
+            let _ = std::fs::remove_file(dest);
         }
     }
 

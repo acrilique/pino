@@ -43,10 +43,13 @@ use aoide::{
 
 use crate::bridge::{self, TrackField, TrackView};
 
-struct ImportRequest {
-    source_path: std::path::PathBuf,
-    track_id: String,
-    metadata: Option<TrackView>,
+/// A file to import as one of the files of the track `track_id`.
+pub struct ImportRequest {
+    pub source_path: PathBuf,
+    pub track_id: String,
+    /// Optional because applying it clears every field it leaves empty: a file nothing is known
+    /// about beyond its own tags must keep them.
+    pub metadata: Option<TrackView>,
 }
 
 // ── Public types ─────────────────────────────────────────────────
@@ -338,22 +341,13 @@ impl Library {
         self.import_requests(requests, on_progress)
     }
 
-    /// `metadata` is optional because applying it clears every field it leaves empty: a file
-    /// nothing is known about beyond its own tags must keep them.
-    pub fn import_file_variant(
-        &self,
-        source_path: &Path,
-        track_id: &str,
-        metadata: Option<&TrackView>,
-    ) -> Result<(u32, Vec<String>)> {
-        self.import_requests(
-            vec![ImportRequest {
-                source_path: source_path.to_path_buf(),
-                track_id: track_id.to_owned(),
-                metadata: metadata.cloned(),
-            }],
-            None,
-        )
+    /// Takes them all at once because every import reads the whole library, to skip the files
+    /// it already has: one call per file makes a large pull or push quadratic.
+    pub fn import_file_variants(&self, requests: Vec<ImportRequest>) -> Result<(u32, Vec<String>)> {
+        if requests.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        self.import_requests(requests, None)
     }
 
     fn import_requests(
@@ -962,7 +956,11 @@ pub(crate) mod db_tests {
         assert_eq!(fx.lib.removed_track_ids().len(), 2);
 
         fx.lib
-            .import_file_variant(&fx.dir.join("a.wav"), &fx.ids[0], None)
+            .import_file_variants(vec![ImportRequest {
+                source_path: fx.dir.join("a.wav"),
+                track_id: fx.ids[0].clone(),
+                metadata: None,
+            }])
             .unwrap();
         assert!(!fx.lib.removed_track_ids().contains(&fx.ids[0]));
     }
