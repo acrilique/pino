@@ -16,9 +16,10 @@ use crate::bridge::TrackView;
 use crate::ffmpeg;
 use crate::format::SupportedFormat;
 use crate::library::{ImportRequest, Library};
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use unicode_normalization::UnicodeNormalization;
 
 // ── Public types ─────────────────────────────────────────────────────────────
@@ -69,12 +70,6 @@ struct PreparedItem<'a> {
     dest_format: SupportedFormat,
     needs_conversion: bool,
     local_conv_path: PathBuf,
-}
-
-struct ConvertJob<'a> {
-    src: &'a Path,
-    dest: &'a Path,
-    format: SupportedFormat,
 }
 
 // ── Sync entry point ─────────────────────────────────────────────────────────
@@ -247,86 +242,48 @@ fn free_filename(stem: &str, ext: &str, taken: &mut HashSet<String>) -> String {
     name
 }
 
-/// Run ffmpeg conversions in parallel, returning which jobs succeeded.
-fn run_conversions(
-    jobs: &[ConvertJob],
-    num_workers: usize,
-    on_progress: &(dyn Fn(SyncProgress) + Sync),
-    warnings: &SyncWarnings,
-) -> Result<Vec<bool>, SyncError> {
-    let total = jobs.len();
-    if total == 0 {
-        return Ok(vec![]);
-    }
-    let total_u32 = u32::try_from(total)?;
-    let results: Vec<std::sync::Mutex<bool>> =
-        (0..total).map(|_| std::sync::Mutex::new(false)).collect();
-    let next_idx = AtomicUsize::new(0);
-    let done_count = AtomicU32::new(0);
-
-    std::thread::scope(|s| {
-        let workers = num_workers.min(total).max(1);
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total {
-                        break;
-                    }
-                    let job = &jobs[idx];
-                    match ffmpeg::convert(job.src, job.dest, job.format) {
-                        Ok(()) => *results[idx].lock().unwrap() = true,
-                        Err(e) => {
-                            warnings
-                                .push(format!("Conversion failed for {}: {e}", job.src.display()));
-                        }
-                    }
-                    let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                    on_progress(SyncProgress {
-                        phase: "Converting files",
-                        current: done,
-                        total: total_u32,
-                    });
-                }
-            });
-        }
-    });
-
-    Ok(results
-        .into_iter()
-        .map(|m| m.into_inner().unwrap())
-        .collect())
-}
-
-/// Run parallel ffmpeg conversions for items that need them.
-///
-/// Returns a per-item boolean indicating whether the conversion succeeded.
+/// Returns, for each item, whether it was converted: `false` also for the ones that need no
+/// conversion.
 fn convert_prepared_items(
     prepared: &[PreparedItem],
     jobs: usize,
     on_progress: &(dyn Fn(SyncProgress) + Sync),
     warnings: &SyncWarnings,
 ) -> Result<Vec<bool>, SyncError> {
-    let items_to_convert: Vec<usize> = prepared
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.needs_conversion)
-        .map(|(i, _)| i)
-        .collect();
-    let conv_jobs: Vec<ConvertJob> = items_to_convert
-        .iter()
-        .map(|&i| ConvertJob {
-            src: &prepared[i].src_path,
-            dest: &prepared[i].local_conv_path,
-            format: prepared[i].dest_format,
-        })
-        .collect();
-    let conv_results = run_conversions(&conv_jobs, jobs, on_progress, warnings)?;
-    let mut convert_ok = vec![false; prepared.len()];
-    for (job_idx, &prep_idx) in items_to_convert.iter().enumerate() {
-        convert_ok[prep_idx] = conv_results[job_idx];
+    let total = prepared.iter().filter(|p| p.needs_conversion).count();
+    if total == 0 {
+        return Ok(vec![false; prepared.len()]);
     }
-    Ok(convert_ok)
+    let total = u32::try_from(total)?;
+    // A pool of its own, since the number of ffmpeg processes at once is the user's choice.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs.max(1))
+        .build()
+        .map_err(std::io::Error::other)?;
+    let done = AtomicU32::new(0);
+
+    Ok(pool.install(|| {
+        prepared
+            .par_iter()
+            .map(|item| {
+                if !item.needs_conversion {
+                    return false;
+                }
+                let converted =
+                    ffmpeg::convert(&item.src_path, &item.local_conv_path, item.dest_format);
+                if let Err(e) = &converted {
+                    let src = item.src_path.display();
+                    warnings.push(format!("Conversion failed for {src}: {e}"));
+                }
+                on_progress(SyncProgress {
+                    phase: "Converting files",
+                    current: done.fetch_add(1, Ordering::Relaxed) + 1,
+                    total,
+                });
+                converted.is_ok()
+            })
+            .collect()
+    }))
 }
 
 /// Returns `(synced, converted, skipped)`.
