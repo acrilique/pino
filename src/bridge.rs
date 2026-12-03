@@ -188,14 +188,9 @@ pub fn apply_view(track: &mut track::Track, view: &TrackView) {
     apply_field(track, TrackField::Tags(view.tags.clone()));
 }
 
-/// Return logical Pino track ID, falling back to aoide's entity UID.
+/// The logical Pino track ID, which every import gives its track.
 pub fn track_id(entity: &Entity) -> String {
-    track_id_from_track(&entity.body.track).unwrap_or_else(|| entity.hdr.uid.to_string())
-}
-
-/// Return stored logical Pino track ID, if any.
-pub fn track_id_from_track(track: &track::Track) -> Option<String> {
-    custom_facet_value(track, &track_id_facet())
+    custom_facet_value(&entity.body.track, &track_id_facet()).unwrap_or_default()
 }
 
 /// Persist logical Pino track ID inside custom track tags.

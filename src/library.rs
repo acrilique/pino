@@ -144,17 +144,13 @@ impl Library {
 
         let collection_uid = rt.block_on(ensure_default_collection(env.db_gatekeeper()))?;
 
-        let lib = Self {
+        Ok(Self {
             rt,
             env,
             collection_uid,
             removed: RemovedTracks::load(db_dir),
             edit_lock: Mutex::new(()),
-        };
-
-        lib.backfill_track_ids()?;
-
-        Ok(lib)
+        })
     }
 }
 
@@ -195,7 +191,7 @@ impl Library {
 
     /// Load every file variant of the logical track identified by `track_id`.
     ///
-    /// Every track carries its ID as a facet (see `backfill_track_ids`), so the lookup is a
+    /// Every track is given its ID as a facet when it is imported, so the lookup is a
     /// tag filter in the database rather than a scan of the collection.
     fn entities_of_track(&self, track_id: &str, context: &'static str) -> Result<Vec<Entity>> {
         let filter = Filter::Tag(TagFilter {
@@ -508,20 +504,6 @@ impl Library {
             .into_iter()
             .flat_map(|track| track.files.into_iter().map(|file| file.file_path))
             .collect())
-    }
-
-    /// No release up to 0.2.3 gave tracks an id, so a library made with any of them arrives here
-    /// without one, and a track without an id is found by no edit or removal. This has to stay
-    /// for as long as such a library may still be opened for the first time.
-    fn backfill_track_ids(&self) -> Result<()> {
-        let mut entities = self.all_entities("search tracks for ID backfill")?;
-        entities.retain(|entity| bridge::track_id_from_track(&entity.body.track).is_none());
-
-        for entity in &mut entities {
-            let entity_uid = entity.hdr.uid.to_string();
-            bridge::set_track_id(&mut entity.body.track, &entity_uid);
-        }
-        self.update_entities(&entities, "backfill logical track IDs")
     }
 
     /// Validate and write back already-existing entities after an in-memory change.
