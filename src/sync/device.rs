@@ -180,7 +180,7 @@ impl<'a> Wanted<'a> {
             tempo: tv.tempo,
             bitrate: self.file.map_or(0, |file| file.bitrate),
             sample_rate: self.file.map_or(0, |file| file.sample_rate),
-            sample_depth: 16,
+            sample_depth: sample_depth(&self.audio_file),
             duration_secs: tv.duration_secs,
             file_size: self.file_size,
             track_number: tv.track_number,
@@ -256,6 +256,22 @@ impl<'a> Wanted<'a> {
         }
         (changed.then_some(patch), edited)
     }
+}
+
+/// Lossy formats have none, and take the 16 bits every track used to be exported with.
+fn sample_depth(audio_file: &Path) -> u16 {
+    use lofty::config::ParseOptions;
+    use lofty::file::AudioFile;
+    use lofty::probe::Probe;
+
+    Probe::open(audio_file)
+        .ok()
+        .and_then(|probe| {
+            let options = ParseOptions::new().read_tags(false);
+            probe.options(options).read().ok()
+        })
+        .and_then(|file| file.properties().bit_depth())
+        .map_or(16, u16::from)
 }
 
 pub(super) struct DeviceTrack {
@@ -989,6 +1005,31 @@ mod tests {
         assert_eq!(device.reconcile(&[], QUIET), Vec::<String>::new());
         let mut export = Export::open(&device.0).unwrap();
         assert_eq!(export.setting(jog_mode).unwrap(), Some(cdj));
+    }
+
+    #[test]
+    fn the_export_tells_a_24_bit_file_from_a_16_bit_one() {
+        let device = Usb::new();
+        device.audio("16.wav", false);
+        let mut wav = crate::library::db_tests::silent_wav();
+        // The same header, saying three bytes a sample.
+        wav[28..32].copy_from_slice(&24_000u32.to_le_bytes());
+        wav[32..34].copy_from_slice(&3u16.to_le_bytes());
+        wav[34..36].copy_from_slice(&24u16.to_le_bytes());
+        std::fs::write(device.0.join("Contents/24.wav"), wav).unwrap();
+
+        let tracks = ["16.wav", "24.wav"].map(track);
+        assert_eq!(device.reconcile(&tracks, QUIET), Vec::<String>::new());
+        let mut depths: Vec<_> = device
+            .tracks()
+            .into_iter()
+            .map(|track| (track.filename, track.sample_depth))
+            .collect();
+        depths.sort();
+        assert_eq!(
+            depths,
+            [("16.wav".to_owned(), 16), ("24.wav".to_owned(), 24)]
+        );
     }
 
     #[test]
