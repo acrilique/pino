@@ -12,7 +12,7 @@
 use super::tracks::{self, Click, Selection};
 use crate::bridge::{TrackField, TrackView};
 use crate::library::Library;
-use crate::prefs::{self, Column, SortKey, SortOrder};
+use crate::prefs::{self, Column, SortOrder};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
@@ -72,7 +72,7 @@ pub struct TrackTable {
     /// The columns shown: `column_order` without the hidden ones.
     columns: Vec<Column>,
     widths: HashMap<Column, f32>,
-    sort: Option<(SortKey, SortOrder)>,
+    sort: Option<(Column, SortOrder)>,
     selection: Selection,
     /// The cell being edited: track id and column.
     editing: Option<(String, Column)>,
@@ -661,13 +661,11 @@ impl TableDelegate for TrackTable {
         let definition = table::Column::new(column.as_str(), column.label())
             .width(px(width))
             .min_width(px(50.));
-        match (column.sort_key(), self.sort) {
-            (None, _) => definition,
-            (Some(key), Some((sorted, SortOrder::Asc))) if key == sorted => definition.ascending(),
-            (Some(key), Some((sorted, SortOrder::Desc))) if key == sorted => {
-                definition.descending()
-            }
-            (Some(_), _) => definition.sortable(),
+        match self.sort {
+            _ if !column.sortable() => definition,
+            Some((sorted, SortOrder::Asc)) if sorted == column => definition.ascending(),
+            Some((sorted, SortOrder::Desc)) if sorted == column => definition.descending(),
+            _ => definition.sortable(),
         }
     }
 
@@ -678,11 +676,7 @@ impl TableDelegate for TrackTable {
         _: &mut Window,
         _: &mut Context<Table>,
     ) {
-        let Some(key) = self
-            .columns
-            .get(col_ix)
-            .and_then(|column| column.sort_key())
-        else {
+        let Some(&key) = self.columns.get(col_ix).filter(|column| column.sortable()) else {
             return;
         };
         self.sort = match sort {

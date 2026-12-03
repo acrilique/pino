@@ -11,7 +11,7 @@
 //! selecting, and turning what the user typed in a cell into an edit.
 
 use crate::bridge::{TrackField, TrackView};
-use crate::prefs::{Column, SortKey, SortOrder};
+use crate::prefs::{Column, SortOrder};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -33,37 +33,38 @@ fn first_file_name(track: &TrackView) -> &str {
         .map_or("", |file| file_basename(&file.file_path))
 }
 
-fn compare(a: &TrackView, b: &TrackView, key: SortKey) -> Ordering {
+fn compare(a: &TrackView, b: &TrackView, key: Column) -> Ordering {
     let text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
     match key {
-        SortKey::Title => text(&a.title, &b.title),
-        SortKey::Artist => text(&a.artist, &b.artist),
-        SortKey::Album => text(&a.album, &b.album),
-        SortKey::Duration => a.duration_secs.cmp(&b.duration_secs),
-        SortKey::Genre => text(&a.genre, &b.genre),
-        SortKey::Composer => text(&a.composer, &b.composer),
-        SortKey::Label => text(&a.label, &b.label),
-        SortKey::Remixer => text(&a.remixer, &b.remixer),
-        SortKey::Key => text(&a.key, &b.key),
-        SortKey::Comment => text(&a.comment, &b.comment),
-        SortKey::Isrc => a.isrc.cmp(&b.isrc),
-        SortKey::Lyricist => text(&a.lyricist, &b.lyricist),
-        SortKey::MixName => text(&a.mix_name, &b.mix_name),
-        SortKey::ReleaseDate => a.release_date.cmp(&b.release_date),
-        SortKey::Bpm => a.tempo.total_cmp(&b.tempo),
-        SortKey::Year => a.year.cmp(&b.year),
-        SortKey::TrackNumber => a.track_number.cmp(&b.track_number),
-        SortKey::DiscNumber => a.disc_number.cmp(&b.disc_number),
-        SortKey::Rating => a.rating.cmp(&b.rating),
-        SortKey::Color => a.color.cmp(&b.color),
-        SortKey::AddedAt => a.added_at.cmp(&b.added_at),
-        SortKey::FileName => text(first_file_name(a), first_file_name(b)),
-        SortKey::Tags => text(&a.tags.join(", "), &b.tags.join(", ")),
+        Column::Title => text(&a.title, &b.title),
+        Column::Artist => text(&a.artist, &b.artist),
+        Column::Album => text(&a.album, &b.album),
+        Column::Formats => Ordering::Equal,
+        Column::Duration => a.duration_secs.cmp(&b.duration_secs),
+        Column::Genre => text(&a.genre, &b.genre),
+        Column::Composer => text(&a.composer, &b.composer),
+        Column::Label => text(&a.label, &b.label),
+        Column::Remixer => text(&a.remixer, &b.remixer),
+        Column::Key => text(&a.key, &b.key),
+        Column::Comment => text(&a.comment, &b.comment),
+        Column::Isrc => a.isrc.cmp(&b.isrc),
+        Column::Lyricist => text(&a.lyricist, &b.lyricist),
+        Column::MixName => text(&a.mix_name, &b.mix_name),
+        Column::ReleaseDate => a.release_date.cmp(&b.release_date),
+        Column::Bpm => a.tempo.total_cmp(&b.tempo),
+        Column::Year => a.year.cmp(&b.year),
+        Column::TrackNumber => a.track_number.cmp(&b.track_number),
+        Column::DiscNumber => a.disc_number.cmp(&b.disc_number),
+        Column::Rating => a.rating.cmp(&b.rating),
+        Column::Color => a.color.cmp(&b.color),
+        Column::AddedAt => a.added_at.cmp(&b.added_at),
+        Column::FileName => text(first_file_name(a), first_file_name(b)),
+        Column::Tags => text(&a.tags.join(", "), &b.tags.join(", ")),
     }
 }
 
 /// The indices of `tracks` in display order: sorted by `sort`, or as they are when `None`.
-pub fn sorted_rows(tracks: &[TrackView], sort: Option<(SortKey, SortOrder)>) -> Vec<usize> {
+pub fn sorted_rows(tracks: &[TrackView], sort: Option<(Column, SortOrder)>) -> Vec<usize> {
     let mut rows: Vec<usize> = (0..tracks.len()).collect();
     if let Some((key, order)) = sort {
         // Stable, so tracks that compare equal keep their library order.
@@ -330,9 +331,9 @@ mod tests {
         assert_eq!(sorted_rows(&tracks, None), [0, 1, 2]);
         let by = |key, order| sorted_rows(&tracks, Some((key, order)));
         // Case does not matter.
-        assert_eq!(by(SortKey::Title, SortOrder::Asc), [2, 0, 1]);
-        assert_eq!(by(SortKey::Title, SortOrder::Desc), [1, 0, 2]);
-        assert_eq!(by(SortKey::Bpm, SortOrder::Asc), [1, 0, 2]);
+        assert_eq!(by(Column::Title, SortOrder::Asc), [2, 0, 1]);
+        assert_eq!(by(Column::Title, SortOrder::Desc), [1, 0, 2]);
+        assert_eq!(by(Column::Bpm, SortOrder::Asc), [1, 0, 2]);
     }
 
     #[test]
@@ -346,7 +347,7 @@ mod tests {
         };
         let tracks = [with_file("/a/zebra.mp3"), with_file("/z/apple.mp3")];
         assert_eq!(
-            sorted_rows(&tracks, Some((SortKey::FileName, SortOrder::Asc))),
+            sorted_rows(&tracks, Some((Column::FileName, SortOrder::Asc))),
             [1, 0]
         );
     }
