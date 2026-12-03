@@ -593,12 +593,28 @@ fn import_covers(
             current: u32::try_from(done + 1).unwrap_or(u32::MAX),
             total,
         });
-        match artwork.import_cover(&track.audio_file) {
-            Ok(Some(path)) => {
-                covers.insert(index, path);
+        // The library's files before the device's copy: a copy converted to WAV or AIFF has
+        // lost the cover that the file it was made from still carries.
+        let sources = track
+            .tv
+            .files
+            .iter()
+            .map(|file| Path::new(&file.file_path))
+            .chain([track.audio_file.as_path()]);
+        let mut failure = None;
+        for source in sources {
+            match artwork.import_cover(source) {
+                Ok(Some(path)) => {
+                    covers.insert(index, path);
+                    failure = None;
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => failure = Some(e),
             }
-            Ok(None) => {}
-            Err(e) => warnings.push(format!("No artwork for '{}': {e}", track.tv.title)),
+        }
+        if let Some(e) = failure {
+            warnings.push(format!("No artwork for '{}': {e}", track.tv.title));
         }
     }
     covers
@@ -918,6 +934,28 @@ mod tests {
             .find(|track| track.filename == "c.wav")
             .unwrap();
         assert_eq!(c.artwork_device_path, spec.thumbnail_path);
+    }
+
+    #[test]
+    fn a_cover_the_device_copy_lost_comes_from_the_library() {
+        let device = Usb::new();
+        device.audio("converted.wav", false);
+        device.audio("original.wav", true);
+        let mut converted = track("converted.wav");
+        converted.files.push(TrackFileView {
+            file_path: device
+                .0
+                .join("Contents/original.wav")
+                .to_string_lossy()
+                .into_owned(),
+            format: "flac".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(device.reconcile(&[converted], QUIET), Vec::<String>::new());
+        assert_eq!(
+            device.tracks()[0].artwork_device_path,
+            rekordlib::artwork_spec(1).unwrap().thumbnail_path
+        );
     }
 
     #[test]
