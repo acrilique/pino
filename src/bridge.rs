@@ -313,16 +313,8 @@ fn set_plain_tags(track: &mut track::Track, labels: Vec<String>) {
     track.tags = tags.canonicalize_into();
 }
 
-/// Extract first label from a faceted tag group.
 fn facet_label(track: &track::Track, facet_id: &FacetId) -> String {
-    track
-        .tags
-        .facets
-        .iter()
-        .find(|ft| ft.facet_id == *facet_id)
-        .and_then(|ft| ft.tags.first())
-        .and_then(|pt| pt.label.as_ref())
-        .map_or_else(String::new, |l| l.as_str().to_owned())
+    custom_facet_value(track, facet_id).unwrap_or_default()
 }
 
 fn custom_facet_value(track: &track::Track, facet_id: &FacetId) -> Option<String> {
