@@ -71,7 +71,7 @@ enum DeviceSettings {
     #[default]
     Unread,
     Reading,
-    Read(Vec<DeviceSetting>),
+    Read(settings::DeviceSettings),
     Failed(String),
 }
 
@@ -394,7 +394,7 @@ impl SyncDialog {
                     }
                     Err(e) => dialog.log(LogKind::Error, format!("Sync failed: {e}")),
                 }
-                // The device may have gained its first export, with settings to show.
+                // What was read may be the defaults of a device that had no export until now.
                 dialog.settings = DeviceSettings::Unread;
                 dialog.check_device(cx);
             },
@@ -870,22 +870,30 @@ impl SyncDialog {
                 return v_flex()
                     .gap_2()
                     .child(message(
-                        "The player settings could not be read. A device has them once it \
-                         has been pushed to."
-                            .into(),
+                        "The player settings could not be read.".into(),
                         muted,
                     ))
                     .child(message(error.clone().into(), cx.theme().danger))
                     .into_any_element();
             }
-            DeviceSettings::Read(settings) => settings,
+            DeviceSettings::Read(read) => read,
         };
+        let new_export = device_settings.new_export;
+        let device_settings = &device_settings.settings;
 
         let dialog = cx.entity();
         let pending = self.pending_settings.len();
         let locked = self.is_busy() || self.saving_settings;
         v_flex()
             .gap_3()
+            .when(new_export, |this| {
+                this.child(message(
+                    "This device has no export yet. These are the defaults: change them now, \
+                     or after pushing."
+                        .into(),
+                    muted,
+                ))
+            })
             .child(
                 v_flex()
                     .id("device-settings")

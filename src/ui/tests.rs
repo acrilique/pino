@@ -401,6 +401,7 @@ fn the_sync_dialog_pushes_and_edits_settings(cx: &mut TestAppContext) {
     let read = |id| {
         crate::sync::settings::read_settings(&usb)
             .unwrap()
+            .settings
             .into_iter()
             .find(|setting| setting.def.id == id)
             .unwrap()
@@ -440,6 +441,62 @@ fn the_sync_dialog_pushes_and_edits_settings(cx: &mut TestAppContext) {
     });
     assert_eq!((pending, read_back), (0, true));
     assert_eq!(read(language), Some(sys::RL_LANGUAGE_DUTCH));
+}
+
+#[gpui_kit::test]
+fn the_sync_dialog_edits_settings_before_the_first_push(cx: &mut TestAppContext) {
+    use rekordlib::sys;
+
+    let fx = Fixture::new(cx);
+    let usb = fx.dir.join("usb");
+    std::fs::create_dir_all(&usb).unwrap();
+    let step = |cx: &mut TestAppContext, act: &dyn Fn(&mut Window, &mut App)| {
+        cx.update_window(fx.window, |_, window, cx| {
+            window.render_frame(cx);
+            act(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let language = || {
+        crate::sync::settings::read_settings(&usb)
+            .unwrap()
+            .settings
+            .into_iter()
+            .find(|setting| setting.def.id == sys::RL_SETTING_MY_LANGUAGE)
+            .unwrap()
+            .value
+    };
+
+    step(cx, &|window, cx| {
+        window.click("sync", cx);
+        window.click("dest", cx);
+        window.input(usb.to_str().unwrap(), cx);
+        window.press("enter", cx);
+    });
+    step(cx, &|window, cx| window.click("pane-settings", cx));
+    assert!(cx.update(|cx| fx.view.read(cx).sync().read(cx).has_settings()));
+    assert_eq!(std::fs::read_dir(&usb).unwrap().count(), 0);
+
+    step(cx, &|window, cx| {
+        window.click(("setting", sys::RL_SETTING_MY_LANGUAGE as usize), cx);
+    });
+    step(cx, &|window, cx| click_label(window, "Dutch", cx));
+    step(cx, &|window, cx| window.click("save-settings", cx));
+    assert_eq!(language(), Some(sys::RL_LANGUAGE_DUTCH));
+
+    // A push takes a device without a manifest for a new one, and must not start the export
+    // over.
+    step(cx, &|window, cx| window.click("pane-sync", cx));
+    step(cx, &|window, cx| {
+        // Waveforms need ffmpeg, which a test machine may lack.
+        window.click("analyze", cx);
+        window.click("push", cx);
+    });
+    let mut export = rekordlib::Export::open(&usb).unwrap();
+    assert_eq!(export.tracks().unwrap().count(), 2);
+    drop(export);
+    assert_eq!(language(), Some(sys::RL_LANGUAGE_DUTCH));
 }
 
 /// Draw the window with the real offscreen renderer and save what it looks like, to check the

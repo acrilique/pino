@@ -9,8 +9,8 @@
 
 //! The player preferences a device carries in its `*SETTING.DAT` files.
 
-use super::SyncError;
-use rekordlib::{Export, sys};
+use super::{SyncError, today};
+use rekordlib::{CreateOptions, Export, Status, sys};
 use std::path::Path;
 
 /// The file a setting is stored in, which is also the kind of equipment it configures.
@@ -57,10 +57,35 @@ pub struct DeviceSetting {
     pub value: Option<u32>,
 }
 
+#[derive(Debug)]
+pub struct DeviceSettings {
+    pub settings: Vec<DeviceSetting>,
+    /// The device has no export, and these are a new one's defaults: the user is told, since
+    /// nothing on the device holds them yet.
+    pub new_export: bool,
+}
+
+/// A device without an export gets a new one (`true`) rather than an error, so that its settings
+/// can be chosen before the first push instead of only after it. Starting one writes nothing
+/// until it is saved, so reading stays harmless. Not `device::open_export`, which loads every
+/// track.
+fn open(dest_dir: &Path) -> Result<(Export, bool), SyncError> {
+    match Export::open(dest_dir) {
+        Ok(export) => Ok((export, false)),
+        Err(e) if matches!(e.status(), Status::NotAnExport) => {
+            let options = CreateOptions {
+                created_date: &today(),
+            };
+            Ok((Export::create(dest_dir, &options)?, true))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Read every setting of the export at `dest_dir`.
-pub fn read_settings(dest_dir: &Path) -> Result<Vec<DeviceSetting>, SyncError> {
-    let mut export = Export::open(dest_dir)?;
-    SETTINGS
+pub fn read_settings(dest_dir: &Path) -> Result<DeviceSettings, SyncError> {
+    let (mut export, new_export) = open(dest_dir)?;
+    let settings = SETTINGS
         .iter()
         .map(|def| {
             Ok(DeviceSetting {
@@ -68,7 +93,11 @@ pub fn read_settings(dest_dir: &Path) -> Result<Vec<DeviceSetting>, SyncError> {
                 value: export.setting(def.id)?,
             })
         })
-        .collect()
+        .collect::<Result<_, SyncError>>()?;
+    Ok(DeviceSettings {
+        settings,
+        new_export,
+    })
 }
 
 /// Write `changes` (setting id and new value) to the export at `dest_dir`. Settings not named
@@ -80,7 +109,7 @@ pub fn write_settings(
     if changes.is_empty() {
         return Ok(());
     }
-    let mut export = Export::open(dest_dir)?;
+    let (mut export, _) = open(dest_dir)?;
     for &(id, value) in changes {
         export.set_setting(id, value)?;
     }
@@ -600,15 +629,12 @@ mod tests {
     fn settings_round_trip_through_a_device() {
         let dir = std::env::temp_dir().join(format!("pino-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // No export yet.
-        assert!(read_settings(&dir).is_err());
-
-        let (mut export, _) = super::super::device::open_export(&dir).unwrap();
-        export.save().unwrap();
-        drop(export);
-
-        // A new export carries Rekordbox's defaults, all of them values the table names.
-        let defaults = read_settings(&dir).unwrap();
+        // The dialog reads whatever directory is typed in, so reading one without an export
+        // must leave it untouched.
+        let read = read_settings(&dir).unwrap();
+        assert!(read.new_export);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let defaults = read.settings;
         assert_eq!(defaults.len(), SETTINGS.len());
         for setting in &defaults {
             let value = setting.value.expect(setting.def.label);
@@ -637,6 +663,7 @@ mod tests {
         let value = |id| {
             read_settings(&dir)
                 .unwrap()
+                .settings
                 .into_iter()
                 .find(|setting| setting.def.id == id)
                 .unwrap()
@@ -657,6 +684,7 @@ mod tests {
             .unwrap()
             .value;
         assert_eq!(value(sys::RL_SETTING_MY_QUANTIZE), quantize);
+        assert!(!read_settings(&dir).unwrap().new_export);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
