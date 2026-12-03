@@ -262,7 +262,7 @@ impl Library {
         }
         self.update_entities(&entities, "replace tracks after edit")?;
 
-        self.export_track_metadata_best_effort(track_id);
+        export_metadata_to_files(&entities);
         Ok(())
     }
 
@@ -430,60 +430,31 @@ impl Library {
 
         Ok((imported, warnings))
     }
-
-    /// Write updated metadata back into the audio file tags, logging instead of failing: the
-    /// database is the source of truth, so an unwritable file must not undo the edit.
-    fn export_track_metadata_best_effort(&self, track_id: &str) {
-        match self.export_track_metadata(track_id) {
-            Ok((_, warnings)) => {
-                for warning in warnings {
-                    eprintln!("metadata export: {warning}");
-                }
-            }
-            Err(e) => eprintln!("metadata export failed for {track_id}: {e}"),
-        }
-    }
-
-    /// Write DB metadata back into the audio file tags for every file variant
-    /// of the logical track identified by `track_id`.
-    ///
-    /// Returns `(exported_count, warnings)`.
-    pub fn export_track_metadata(&self, track_id: &str) -> Result<(u32, Vec<String>)> {
-        use aoide::media_file::io::export::{ExportTrackConfig, export_track_to_file_path};
-
-        let entities = self.entities_of_track(track_id, "search tracks for metadata export")?;
-        if entities.is_empty() {
-            return Err(anyhow!("track not found: {track_id}"));
-        }
-
-        let config = ExportTrackConfig::default();
-        let mut exported = 0u32;
-        let mut warnings = Vec::new();
-
-        for entity in entities {
-            let mut track = entity.body.track.clone();
-            let file_path = track.media_source.content.link.path.as_str().to_owned();
-            let path = std::path::PathBuf::from(&file_path);
-
-            if !path.exists() {
-                warnings.push(format!("{file_path}: file not found, skipped"));
-                continue;
-            }
-
-            match export_track_to_file_path(&path, &config, &mut track, None) {
-                Ok(()) => exported += 1,
-                Err(e) => warnings.push(format!("{file_path}: export failed ({e})")),
-            }
-        }
-
-        Ok((exported, warnings))
-    }
 }
 
 // ── Internals ────────────────────────────────────────────────────
 
 const DEFAULT_COLLECTION_TITLE: &str = "Pino Library";
 const DEFAULT_COLLECTION_KIND: &str = "pino";
+
+/// Write the metadata of `entities` into the tags of their audio files, logging instead of
+/// failing: the database is the source of truth, so an unwritable file must not undo the edit.
+fn export_metadata_to_files(entities: &[Entity]) {
+    use aoide::media_file::io::export::{ExportTrackConfig, export_track_to_file_path};
+
+    let config = ExportTrackConfig::default();
+    for entity in entities {
+        let mut track = entity.body.track.clone();
+        let path = PathBuf::from(track.media_source.content.link.path.as_str());
+        if !path.exists() {
+            eprintln!("metadata export: {}: file not found", path.display());
+            continue;
+        }
+        if let Err(e) = export_track_to_file_path(&path, &config, &mut track, None) {
+            eprintln!("metadata export: {}: {e}", path.display());
+        }
+    }
+}
 
 /// Find the default Pino collection, or create one if none exists.
 async fn ensure_default_collection(
