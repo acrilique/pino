@@ -10,6 +10,7 @@ Built with [GPUI](https://www.gpui.rs/) and [GPUI Kit](https://gpui-kit.com/).
 - Audio format conversion via FFmpeg (MP3, M4A, etc.)
 - Bidirectional sync with USB devices (pull from device, push to device)
 - A push keeps what is already on the device: playlists, play history and tracks exported by other programs
+- Tracks removed from the library are not pulled back from a device, and can be removed from it too
 - Waveforms for the tracks pushed to a device, analysed from the audio
 - Player settings of a device (the `*SETTING.DAT` files) can be changed from the sync dialog
 - Metadata extraction from audio file tags, with in-app editing written back to the files

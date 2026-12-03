@@ -24,7 +24,8 @@ pub struct PullResult {
 ///
 /// For each track on the remote that doesn't exist locally, copies the audio file from
 /// `<USB>/Contents/` to `~/.local/share/pino/imported/` and registers it in the local library,
-/// with the metadata the device's export has for it. Nothing is written to the device.
+/// with the metadata the device's export has for it. Tracks that were removed from the library
+/// are left out, or a pull would undo the removal. Nothing is written to the device.
 pub fn pull_from_remote(
     lib: &Library,
     dest_dir: &Path,
@@ -34,8 +35,13 @@ pub fn pull_from_remote(
     let local_tracks = lib.all_tracks()?;
     device.adopt_local_ids(&local_tracks);
 
-    let local_ids: HashSet<&str> = local_tracks.iter().map(|t| t.id.as_str()).collect();
-    let to_pull = device.missing_from(&local_ids)?;
+    let removed_ids = lib.removed_track_ids();
+    let unwanted: HashSet<&str> = local_tracks
+        .iter()
+        .map(|t| t.id.as_str())
+        .chain(removed_ids.iter().map(String::as_str))
+        .collect();
+    let to_pull = device.missing_from(&unwanted)?;
 
     if to_pull.is_empty() {
         return Ok(PullResult {

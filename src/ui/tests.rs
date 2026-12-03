@@ -318,6 +318,48 @@ fn the_heading_menu_shows_and_hides_columns(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_sync_dialog_removes_from_the_device_when_asked_twice(cx: &mut TestAppContext) {
+    let fx = Fixture::new(cx);
+    let usb = fx.dir.join("usb");
+    std::fs::create_dir_all(&usb).unwrap();
+    let on_device = || {
+        let mut export = rekordlib::Export::open(&usb).unwrap();
+        export.tracks().unwrap().count()
+    };
+    let click = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(fx.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    cx.update_window(fx.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sync", cx);
+        window.click("dest", cx);
+        window.input(usb.to_str().unwrap(), cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    // Waveforms need ffmpeg, which a test machine may lack.
+    click("analyze", cx);
+    click("push", cx);
+    assert_eq!(on_device(), 2);
+
+    let (_, removed) = fx.row(0, cx);
+    fx.lib.delete_track(&removed).unwrap();
+    click("recheck", cx);
+
+    click("remove", cx);
+    assert_eq!(on_device(), 2);
+    click("remove", cx);
+    assert_eq!(on_device(), 1);
+}
+
+#[gpui_kit::test]
 fn the_sync_dialog_pushes_and_edits_settings(cx: &mut TestAppContext) {
     use rekordlib::sys;
 

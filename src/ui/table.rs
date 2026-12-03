@@ -367,9 +367,10 @@ impl TrackTable {
             track.files.retain(|file| file.file_path != file_path);
         }
         let lib = self.lib.clone();
+        let id = id.to_owned();
         let file_path = file_path.to_owned();
         cx.background_spawn(async move {
-            if let Err(e) = lib.delete_track_by_path(&file_path) {
+            if let Err(e) = lib.delete_track_file(&id, &file_path) {
                 eprintln!("file removal failed for {file_path}: {e}");
             }
         })

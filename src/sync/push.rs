@@ -459,6 +459,23 @@ mod tests {
             let status = crate::sync::check_sync_status(lib, &self.usb).unwrap();
             (status.to_push, status.to_pull, status.known_device)
         }
+
+        fn removed(&self, lib: &Library) -> u32 {
+            crate::sync::check_sync_status(lib, &self.usb)
+                .unwrap()
+                .removed
+        }
+
+        fn device_paths(&self) -> Vec<String> {
+            let mut export = rekordlib::Export::open(&self.usb).unwrap();
+            let mut paths: Vec<_> = export
+                .tracks()
+                .unwrap()
+                .map(|track| track.unwrap().file_path)
+                .collect();
+            paths.sort();
+            paths
+        }
     }
 
     impl Drop for Fixture {
@@ -505,6 +522,82 @@ mod tests {
             );
         }
         assert!(theirs.iter().any(|t| t.title == "Song" && t.rating == 4));
+    }
+
+    #[test]
+    fn a_removed_track_is_not_pulled_and_can_leave_the_device() {
+        let fx = Fixture::new();
+        fx.push();
+        // Another library has the same tracks: to it, nothing was removed.
+        let other = Library::open(&fx.dir.join("other-db")).unwrap();
+        crate::sync::pull_from_remote(&other, &fx.usb, &|_| {}).unwrap();
+
+        let removed = fx
+            .lib
+            .all_tracks()
+            .unwrap()
+            .into_iter()
+            .find(|track| track.files[0].file_path.ends_with("a.wav"))
+            .unwrap();
+        fx.lib.delete_track(&removed.id).unwrap();
+        assert_eq!(fx.status(&fx.lib), (0, 0, true));
+        assert_eq!(fx.removed(&fx.lib), 1);
+        let pulled = crate::sync::pull_from_remote(&fx.lib, &fx.usb, &|_| {}).unwrap();
+        assert_eq!(pulled.pulled, 0);
+        assert_eq!(fx.lib.all_tracks().unwrap().len(), 1);
+
+        // A library that never had the track sees one to pull, and removes nothing.
+        let third = Library::open(&fx.dir.join("third-db")).unwrap();
+        assert_eq!(fx.status(&third), (0, 2, true));
+        let result = crate::sync::remove_from_device(&third, &fx.usb).unwrap();
+        assert_eq!(result.removed, 0);
+        assert_eq!(fx.device_paths(), ["/Contents/a.wav", "/Contents/b.wav"]);
+
+        let result = crate::sync::remove_from_device(&fx.lib, &fx.usb).unwrap();
+        assert_eq!((result.removed, result.warnings), (1, Vec::new()));
+        assert_eq!(fx.device_paths(), ["/Contents/b.wav"]);
+        assert!(!fx.usb.join("Contents/a.wav").exists());
+        assert!(fx.usb.join("Contents/b.wav").is_file());
+        assert_eq!(fx.status(&fx.lib), (0, 0, true));
+        assert_eq!(fx.removed(&fx.lib), 0);
+        // The library that still has the track would push it again.
+        assert_eq!(fx.status(&other), (1, 0, true));
+    }
+
+    #[test]
+    fn a_removed_track_imported_again_keeps_its_device_copy() {
+        let fx = Fixture::new();
+        // Enough metadata to tell the tracks apart by it. The test files cannot carry tags, so
+        // a new entry has to be given it again.
+        let describe = |lib: &Library| {
+            for track in lib.all_tracks().unwrap() {
+                let path = &track.files[0].file_path;
+                let name = path.rsplit('/').next().unwrap().to_owned();
+                for field in [
+                    TrackField::Title(name),
+                    TrackField::Artist("Someone".to_owned()),
+                ] {
+                    lib.update_track(&track.id, &field).unwrap();
+                }
+            }
+        };
+        describe(&fx.lib);
+        fx.push();
+
+        let removed = fx.lib.all_tracks().unwrap().remove(0);
+        fx.lib.delete_track(&removed.id).unwrap();
+        assert_eq!(fx.removed(&fx.lib), 1);
+        fx.lib
+            .import_files_with_progress(&[PathBuf::from(&removed.files[0].file_path)], None)
+            .unwrap();
+        describe(&fx.lib);
+
+        // The new entry is recognised as the track the device has.
+        assert_eq!(fx.status(&fx.lib), (0, 0, true));
+        assert_eq!(fx.removed(&fx.lib), 0);
+        let result = crate::sync::remove_from_device(&fx.lib, &fx.usb).unwrap();
+        assert_eq!(result.removed, 0);
+        assert_eq!(fx.device_paths(), ["/Contents/a.wav", "/Contents/b.wav"]);
     }
 
     #[test]

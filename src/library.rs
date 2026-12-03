@@ -14,9 +14,10 @@
 //! dedicated tokio runtime.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     num::{NonZeroU32, NonZeroU64},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::{Context, anyhow};
@@ -61,6 +62,41 @@ pub struct Library {
     rt: tokio::runtime::Runtime,
     env: Environment,
     collection_uid: CollectionUid,
+    removed: RemovedTracks,
+}
+
+/// The ids of the tracks the user took out of the library, kept in `removed.txt` beside the
+/// database. A device holding a track the library lacks cannot say whether the track was removed
+/// here or pushed from another library; this can.
+struct RemovedTracks {
+    path: PathBuf,
+    ids: Mutex<BTreeSet<String>>,
+}
+
+impl RemovedTracks {
+    fn load(db_dir: &Path) -> Self {
+        let path = db_dir.join("removed.txt");
+        let ids = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            path,
+            ids: Mutex::new(ids),
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut BTreeSet<String>) -> bool) -> Result<()> {
+        let mut ids = self.ids.lock().unwrap();
+        if !change(&mut ids) {
+            return Ok(());
+        }
+        let text: String = ids.iter().flat_map(|id| [id.as_str(), "\n"]).collect();
+        std::fs::write(&self.path, text).with_context(|| format!("write {}", self.path.display()))
+    }
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────
@@ -105,6 +141,7 @@ impl Library {
             rt,
             env,
             collection_uid,
+            removed: RemovedTracks::load(db_dir),
         };
 
         lib.backfill_track_ids()?;
@@ -178,6 +215,10 @@ impl Library {
         Ok(group_track_views(entities.iter().map(bridge::flatten)))
     }
 
+    pub fn removed_track_ids(&self) -> HashSet<String> {
+        self.removed.ids.lock().unwrap().iter().cloned().collect()
+    }
+
     #[cfg(test)]
     pub fn track_ids(&self) -> Result<Vec<String>> {
         let mut ids = Vec::new();
@@ -232,11 +273,24 @@ impl Library {
             self.delete_track_by_path(&content_path)?;
         }
 
+        self.removed.change(|ids| ids.insert(track_id.to_owned()))
+    }
+
+    /// Removing the last file of a track removes the track, which has to be remembered like any
+    /// other removal.
+    pub fn delete_track_file(&self, track_id: &str, content_path: &str) -> Result<()> {
+        self.delete_track_by_path(content_path)?;
+        if self
+            .entities_of_track(track_id, "search tracks after file deletion")?
+            .is_empty()
+        {
+            self.removed.change(|ids| ids.insert(track_id.to_owned()))?;
+        }
         Ok(())
     }
 
     /// Delete a track by its media source content path.
-    pub fn delete_track_by_path(&self, content_path: &str) -> Result<()> {
+    fn delete_track_by_path(&self, content_path: &str) -> Result<()> {
         use std::borrow::Cow;
 
         let collection_uid = self.collection_uid.clone();
@@ -311,6 +365,15 @@ impl Library {
         use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
         let config = ImportTrackConfig::default();
+        // Almost always empty: new files get new ids.
+        let returning: Vec<String> = {
+            let removed = self.removed.ids.lock().unwrap();
+            requests
+                .iter()
+                .filter(|request| removed.contains(&request.track_id))
+                .map(|request| request.track_id.clone())
+                .collect()
+        };
 
         // Load all existing content paths once to avoid O(n) full-table scans.
         let existing_paths = self.existing_content_paths()?;
@@ -354,6 +417,16 @@ impl Library {
 
         append_import_summary_warnings(&mut warnings, &summary);
         let imported = import_summary_count(&summary);
+
+        // A removed track that is imported again under its id is no longer removed.
+        for id in returning {
+            if !self
+                .entities_of_track(&id, "search tracks after import")?
+                .is_empty()
+            {
+                self.removed.change(|ids| ids.remove(&id))?;
+            }
+        }
 
         Ok((imported, warnings))
     }
@@ -861,5 +934,36 @@ pub(crate) mod db_tests {
 
         assert_eq!(fx.lib.track_ids().unwrap(), [fx.ids[1].clone()]);
         assert!(fx.lib.delete_track("no-such-track").is_err());
+    }
+
+    #[test]
+    fn removed_tracks_are_remembered_until_they_come_back() {
+        let fx = Fixture::new();
+        let removed = HashSet::from([fx.ids[0].clone()]);
+        assert!(fx.lib.removed_track_ids().is_empty());
+
+        fx.lib.delete_track(&fx.ids[0]).unwrap();
+        assert_eq!(fx.lib.removed_track_ids(), removed);
+        // The list outlives the process.
+        assert_eq!(
+            RemovedTracks::load(&fx.dir.join("db"))
+                .ids
+                .into_inner()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Removing the only file of a track removes the track.
+        let other = fx.lib.all_tracks().unwrap().remove(0);
+        fx.lib
+            .delete_track_file(&other.id, &other.files[0].file_path)
+            .unwrap();
+        assert_eq!(fx.lib.removed_track_ids().len(), 2);
+
+        fx.lib
+            .import_file_variant(&fx.dir.join("a.wav"), &fx.ids[0], None)
+            .unwrap();
+        assert!(!fx.lib.removed_track_ids().contains(&fx.ids[0]));
     }
 }

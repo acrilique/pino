@@ -375,6 +375,44 @@ impl<'a> Device<'a> {
         Ok(missing)
     }
 
+    /// The export is saved before any file is deleted: a player shown a track whose file is gone
+    /// fails to load it, while a file the export does not name is harmless.
+    pub fn remove(
+        mut self,
+        ids: &HashSet<String>,
+        warnings: &SyncWarnings,
+    ) -> Result<u32, SyncError> {
+        let paths: Vec<String> = self
+            .manifest
+            .tracks
+            .iter()
+            .filter(|(_, id)| ids.contains(*id))
+            .map(|(path, _)| path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Ok(0);
+        }
+
+        for track in &self.existing {
+            if paths.contains(&track.file_path) {
+                self.export.remove_track(track.id, true)?;
+            }
+        }
+        self.export.save()?;
+
+        for path in &paths {
+            let audio_file = self.dest_dir.join(path.trim_start_matches('/'));
+            match std::fs::remove_file(&audio_file) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warnings.push(format!("Could not delete {}: {e}", audio_file.display())),
+            }
+            self.manifest.tracks.remove(path);
+        }
+        self.manifest.save(self.dest_dir)?;
+        Ok(u32::try_from(paths.len())?)
+    }
+
     /// Only the tracks both the manifest and `local_tracks` have are touched. The rest of the
     /// export belongs to someone else: playlists, play history and player settings to the user
     /// and their players, other tracks to the program or the library that put them there.

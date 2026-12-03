@@ -94,6 +94,9 @@ pub struct SyncDialog {
 
     pushing: bool,
     pulling: bool,
+    removing: bool,
+    /// Removing from the device was asked for once, and deletes only when asked again.
+    confirm_remove: bool,
     checking: bool,
     /// Counts the device checks, so that the answer to an old one is dropped.
     check_generation: u64,
@@ -155,6 +158,8 @@ impl SyncDialog {
             ffmpeg_missing: false,
             pushing: false,
             pulling: false,
+            removing: false,
+            confirm_remove: false,
             checking: false,
             check_generation: 0,
             status: None,
@@ -171,9 +176,9 @@ impl SyncDialog {
         dialog
     }
 
-    /// A push or a pull is running.
+    /// A push, a pull or a removal is running.
     pub fn is_busy(&self) -> bool {
-        self.pushing || self.pulling
+        self.pushing || self.pulling || self.removing
     }
 
     /// Tell the dialog what the library holds, to count the tracks a push would convert.
@@ -274,6 +279,7 @@ impl SyncDialog {
     /// Count what a push and a pull would move between the library and the device.
     fn check_device(&mut self, cx: &mut Context<Self>) {
         self.check_generation += 1;
+        self.confirm_remove = false;
         self.status = None;
         self.dest_error = None;
         self.checking = false;
@@ -431,6 +437,46 @@ impl SyncDialog {
         );
     }
 
+    /// Asked twice, since what is deleted from the device (files, playlist and history entries)
+    /// does not come back.
+    fn remove_clicked(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_remove {
+            self.confirm_remove = true;
+            cx.notify();
+            return;
+        }
+        self.confirm_remove = false;
+
+        let lib = self.lib.clone();
+        let dest = PathBuf::from(&self.dest_dir);
+        self.log.clear();
+        self.progress = None;
+        self.removing = true;
+        cx.notify();
+
+        run_with_progress(
+            cx,
+            move |_| sync::remove_from_device(&lib, &dest),
+            Self::show_progress,
+            |dialog, result, cx| {
+                dialog.removing = false;
+                match result {
+                    Ok(result) => {
+                        dialog.log(
+                            LogKind::Success,
+                            format!("Removed {} track(s) from device.", result.removed),
+                        );
+                        for warning in &result.warnings {
+                            dialog.log(LogKind::Warning, warning.clone());
+                        }
+                    }
+                    Err(e) => dialog.log(LogKind::Error, format!("Removal failed: {e}")),
+                }
+                dialog.check_device(cx);
+            },
+        );
+    }
+
     fn show_progress(&mut self, progress: SyncProgress, cx: &mut Context<Self>) {
         self.progress = Some(progress);
         cx.notify();
@@ -559,7 +605,7 @@ impl SyncDialog {
             return Some(line.into_any_element());
         }
         let status = self.status?;
-        if status.to_push == 0 && status.to_pull == 0 {
+        if status.to_push == 0 && status.to_pull == 0 && status.removed == 0 {
             if self.is_busy() || !self.log.is_empty() {
                 return None;
             }
@@ -580,6 +626,16 @@ impl SyncDialog {
                     this.child(status_line(
                         "↓",
                         format!("{} track(s) on device not in your library", status.to_pull),
+                        theme.foreground,
+                    ))
+                })
+                .when(status.removed > 0, |this| {
+                    this.child(status_line(
+                        "✕",
+                        format!(
+                            "{} track(s) removed from your library still on device",
+                            status.removed
+                        ),
                         theme.foreground,
                     ))
                 })
@@ -766,6 +822,27 @@ impl SyncDialog {
                         .on_click(cx.listener(|dialog, _: &ClickEvent, _, cx| dialog.pull(cx))),
                 )
             })
+            .when_some(
+                status.map(|status| status.removed).filter(|n| *n > 0),
+                |this, removed| {
+                    let label: SharedString = if self.removing {
+                        "Removing...".into()
+                    } else if self.confirm_remove {
+                        format!("Delete {removed} track(s) and their files from the device").into()
+                    } else {
+                        "Remove from device".into()
+                    };
+                    this.child(
+                        Button::new("remove")
+                            .when(self.confirm_remove, Button::danger)
+                            .label(label)
+                            .disabled(self.is_busy())
+                            .on_click(cx.listener(|dialog, _: &ClickEvent, _, cx| {
+                                dialog.remove_clicked(cx);
+                            })),
+                    )
+                },
+            )
             // Also with nothing new to push: a push carries edits to the device too, and
             // analyses tracks that have no waveform there yet.
             .when(status.is_some(), |this| this.child(self.render_push(cx)))

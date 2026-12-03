@@ -12,11 +12,13 @@ mod device;
 mod import;
 mod pull;
 mod push;
+mod remove;
 pub mod settings;
 
 pub use import::{import_files, import_folder};
 pub use pull::pull_from_remote;
 pub use push::{SyncConfig, sync};
+pub use remove::remove_from_device;
 
 use crate::format::SupportedFormat;
 use crate::library::Library;
@@ -106,6 +108,8 @@ pub struct SyncProgress {
 pub struct SyncStatus {
     pub to_push: u32,
     pub to_pull: u32,
+    /// Tracks on the device that were removed from the library. They are not pulled.
+    pub removed: u32,
     pub known_device: bool,
 }
 
@@ -118,6 +122,7 @@ pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, S
         return Ok(SyncStatus {
             to_push: u32::try_from(local_tracks.len())?,
             to_pull: 0,
+            removed: 0,
             known_device: false,
         });
     };
@@ -125,9 +130,15 @@ pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, S
 
     let local_ids: HashSet<&str> = local_tracks.iter().map(|t| t.id.as_str()).collect();
     let device_ids = device.track_ids();
+    let removed_ids = lib.removed_track_ids();
+    let device_only = || device_ids.difference(&local_ids);
+    let removed = device_only()
+        .filter(|id| removed_ids.contains(**id))
+        .count();
     Ok(SyncStatus {
         to_push: u32::try_from(local_ids.difference(&device_ids).count())?,
-        to_pull: u32::try_from(device_ids.difference(&local_ids).count())?,
+        to_pull: u32::try_from(device_only().count() - removed)?,
+        removed: u32::try_from(removed)?,
         known_device: true,
     })
 }
