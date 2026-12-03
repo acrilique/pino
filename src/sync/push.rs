@@ -624,58 +624,30 @@ mod tests {
 
     #[test]
     fn sync_writes_a_device_export() {
-        let dir = std::env::temp_dir().join(format!("pino-test-{}", uuid::Uuid::new_v4()));
-        let music = dir.join("music");
-        std::fs::create_dir_all(&music).unwrap();
-        let files: Vec<_> = ["a.wav", "b.wav"].iter().map(|n| music.join(n)).collect();
-        for file in &files {
-            std::fs::write(file, crate::library::db_tests::silent_wav()).unwrap();
-        }
-        let lib = Library::open(&dir.join("db")).unwrap();
-        lib.import_files_with_progress(&files, None).unwrap();
-
-        let usb = dir.join("usb");
-        let config = SyncConfig {
-            supported_formats: vec![SupportedFormat::Wav],
-            convert_to: None,
-            jobs: 1,
-            analyze: false,
-        };
-        let first = sync(&lib, &usb, &config, &|_| {}).unwrap();
+        let fx = Fixture::new();
+        let first = fx.push();
         assert_eq!(first.warnings, Vec::<String>::new());
         assert_eq!((first.synced, first.skipped), (2, 0));
+        assert_eq!(fx.device_paths(), ["/Contents/a.wav", "/Contents/b.wav"]);
+        assert!(fx.usb.join("Contents/a.wav").is_file());
 
-        let mut export = rekordlib::Export::open(&usb).unwrap();
-        let mut paths: Vec<_> = export
-            .tracks()
-            .unwrap()
-            .map(|track| track.unwrap().file_path)
-            .collect();
-        paths.sort();
-        assert_eq!(paths, ["/Contents/a.wav", "/Contents/b.wav"]);
-        assert!(usb.join("Contents/a.wav").is_file());
-        drop(export);
-
-        let second = sync(&lib, &usb, &config, &|_| {}).unwrap();
+        let second = fx.push();
         assert_eq!(second.to_string(), "Everything is up to date.");
         assert_eq!(second.warnings, Vec::<String>::new());
 
         // An edit made between two pushes reaches the export with the push that follows it.
-        let edited = lib.all_tracks().unwrap().remove(0);
-        lib.update_track(&edited.id, &TrackField::Artist("Someone".to_owned()))
+        let edited = fx.lib.all_tracks().unwrap().remove(0);
+        fx.lib
+            .update_track(&edited.id, &TrackField::Artist("Someone".to_owned()))
             .unwrap();
-        let third = sync(&lib, &usb, &config, &|_| {}).unwrap();
+        let third = fx.push();
         assert_eq!((third.synced, third.updated), (0, 1));
-        let mut export = rekordlib::Export::open(&usb).unwrap();
+        let mut export = rekordlib::Export::open(&fx.usb).unwrap();
         let artists = export
             .tracks()
             .unwrap()
             .filter(|track| track.as_ref().unwrap().artist == "Someone")
             .count();
         assert_eq!(artists, 1);
-        drop(export);
-
-        drop(lib);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
