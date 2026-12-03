@@ -16,7 +16,7 @@ use crate::bridge::TrackView;
 use crate::ffmpeg;
 use crate::format::SupportedFormat;
 use crate::library::Library;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use unicode_normalization::UnicodeNormalization;
@@ -128,17 +128,12 @@ pub fn sync(
         });
     }
 
-    // Seed dedup map with just the bare filenames already on the remote.
-    let mut used_filenames: HashMap<String, u32> = device
-        .track_paths()
-        .filter_map(|path| path.rsplit('/').next())
-        .map(|name| (name.to_owned(), 1u32))
-        .collect();
+    let mut taken_filenames = device.taken_filenames();
     let conv_dir = converted_dir();
     std::fs::create_dir_all(&conv_dir)?;
 
     let (prepared, mut skipped) =
-        prepare_sync_items(&to_sync, config, &mut used_filenames, &conv_dir, &warnings);
+        prepare_sync_items(&to_sync, config, &mut taken_filenames, &conv_dir, &warnings);
     let convert_ok = convert_prepared_items(&prepared, config.jobs, on_progress, &warnings)?;
     let (synced, converted, copy_skipped) = copy_to_destination(
         &prepared,
@@ -178,7 +173,7 @@ pub fn sync(
 fn prepare_sync_items<'a>(
     to_sync: &[&'a TrackView],
     config: &SyncConfig,
-    used_filenames: &mut HashMap<String, u32>,
+    taken_filenames: &mut HashSet<String>,
     conv_dir: &Path,
     warnings: &SyncWarnings,
 ) -> (Vec<PreparedItem<'a>>, u32) {
@@ -217,16 +212,7 @@ fn prepare_sync_items<'a>(
         // reads NFC from the PDB but finds NFD on disk and crashes on load.
         let original_stem: String = original_stem.nfc().collect();
 
-        let dest_filename = {
-            let base = format!("{original_stem}.{dest_ext}");
-            let count = used_filenames.entry(base.clone()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                base
-            } else {
-                format!("{original_stem}_{count}.{dest_ext}")
-            }
-        };
+        let dest_filename = free_filename(&original_stem, dest_ext, taken_filenames);
 
         let local_conv_path = if needs_conversion {
             let base = conv_dir.join(format!("{original_stem}.{dest_ext}"));
@@ -247,6 +233,18 @@ fn prepare_sync_items<'a>(
     }
 
     (prepared, skipped)
+}
+
+/// A suffixed name is claimed like any other, or it could be handed out again to a file that is
+/// really called that.
+fn free_filename(stem: &str, ext: &str, taken: &mut HashSet<String>) -> String {
+    let mut name = format!("{stem}.{ext}");
+    let mut n = 2u32;
+    while !taken.insert(name.to_lowercase()) {
+        name = format!("{stem}_{n}.{ext}");
+        n += 1;
+    }
+    name
 }
 
 /// Run ffmpeg conversions in parallel, returning which jobs succeeded.
@@ -482,6 +480,46 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn device_filenames_never_collide() {
+        let mut taken = HashSet::from(["x.wav".to_owned()]);
+        let mut name = |stem| free_filename(stem, "wav", &mut taken);
+        assert_eq!(name("x"), "x_2.wav");
+        // The name just made up is as taken as one that was there.
+        assert_eq!(name("x_2"), "x_2_2.wav");
+        // The device's file system does not tell these apart.
+        assert_eq!(name("X"), "X_3.wav");
+        assert_eq!(name("y"), "y.wav");
+    }
+
+    #[test]
+    fn a_push_leaves_another_programs_file_alone() {
+        let fx = Fixture::new();
+        std::fs::create_dir_all(fx.usb.join("Contents")).unwrap();
+        std::fs::write(fx.usb.join("Contents/a.wav"), b"theirs").unwrap();
+        {
+            let (mut export, _) = crate::sync::device::open_export(&fx.usb).unwrap();
+            export
+                .add_track(&rekordlib::TrackInput {
+                    title: "Theirs",
+                    file_path: "/Contents/a.wav",
+                    ..rekordlib::TrackInput::default()
+                })
+                .unwrap();
+            export.save().unwrap();
+        }
+
+        assert_eq!(fx.push().synced, 2);
+        assert_eq!(
+            std::fs::read(fx.usb.join("Contents/a.wav")).unwrap(),
+            b"theirs"
+        );
+        assert_eq!(
+            fx.device_paths(),
+            ["/Contents/a.wav", "/Contents/a_2.wav", "/Contents/b.wav"]
+        );
     }
 
     #[test]

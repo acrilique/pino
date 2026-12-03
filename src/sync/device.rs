@@ -282,8 +282,20 @@ impl<'a> Device<'a> {
         self.manifest.tracks.values().map(String::as_str).collect()
     }
 
-    pub fn track_paths(&self) -> impl Iterator<Item = &str> {
-        self.manifest.tracks.keys().map(String::as_str)
+    /// The names a new file in `Contents` must avoid, in lowercase because FAT and exFAT ignore
+    /// case. Files the export names without pino having put them there count as well: copying
+    /// over one would replace another program's track with ours under its row.
+    pub fn taken_filenames(&self) -> HashSet<String> {
+        let exported = self.existing.iter().map(|track| track.file_path.as_str());
+        self.manifest
+            .tracks
+            .keys()
+            .map(String::as_str)
+            .chain(exported)
+            .filter_map(|path| path.strip_prefix("/Contents/"))
+            .filter(|name| !name.contains('/'))
+            .map(str::to_lowercase)
+            .collect()
     }
 
     pub fn record(&mut self, filename: &str, id: &str) {
