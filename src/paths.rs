@@ -19,8 +19,3 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("pino")
 }
-
-/// Directory for the aoide database (`Library::open` takes a dir).
-pub fn db_dir() -> PathBuf {
-    data_dir()
-}

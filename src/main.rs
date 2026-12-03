@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 fn main() {
     // Opened before the UI starts: the first tracks are on screen with the window.
-    let lib = Arc::new(library::Library::open(&paths::db_dir()).expect("open library"));
+    let lib = Arc::new(library::Library::open(&paths::data_dir()).expect("open library"));
     let tracks = lib.all_tracks().unwrap_or_default();
     ui::run(lib, tracks);
 }
