@@ -270,6 +270,30 @@ fn the_row_menu_removes_the_selected_tracks(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn removing_the_last_file_of_a_track_removes_its_row(cx: &mut TestAppContext) {
+    let fx = Fixture::new(cx);
+
+    cx.update_window(fx.window, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .within(("row", 0usize))
+            .right_click(("format", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(fx.window, |_, window, cx| {
+        window.render_frame(cx);
+        click_label(window, "Remove wav file", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let shown: Vec<String> = fx.tracks(cx).into_iter().map(|t| t.id).collect();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(fx.lib.track_ids().unwrap(), shown);
+}
+
+#[gpui_kit::test]
 fn the_heading_menu_shows_and_hides_columns(cx: &mut TestAppContext) {
     let fx = Fixture::new(cx);
     let hidden = |fx: &Fixture, column, cx: &mut TestAppContext| {

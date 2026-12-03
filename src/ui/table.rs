@@ -363,8 +363,16 @@ impl TrackTable {
 
     /// Take one file of a track out of the library. The file stays on disk.
     fn remove_file(&mut self, id: &str, file_path: &str, cx: &mut Context<Table>) {
-        if let Some(track) = self.track_mut(id) {
+        let emptied = self.track_mut(id).is_some_and(|track| {
             track.files.retain(|file| file.file_path != file_path);
+            track.files.is_empty()
+        });
+        if emptied {
+            // The library drops a track with its last file, and a row left here could still be
+            // edited, into a track that is gone.
+            self.tracks.retain(|track| track.id != id);
+            self.editing = None;
+            self.resort();
         }
         let lib = self.lib.clone();
         let id = id.to_owned();
@@ -442,6 +450,7 @@ impl TrackTable {
                 let label = SharedString::from(format!("Remove {} file", file.format));
                 div()
                     .id(("format", file_ix))
+                    .test_support()
                     .child(
                         Tag::secondary()
                             .small()
