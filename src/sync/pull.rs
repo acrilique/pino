@@ -74,14 +74,7 @@ pub fn pull_from_remote(
             continue;
         }
 
-        let dest = {
-            let candidate = import_dir.join(filename);
-            if candidate.exists() {
-                unique_path(&candidate)
-            } else {
-                candidate
-            }
-        };
+        let dest = unique_path(&import_dir.join(filename));
 
         if let Err(e) = std::fs::copy(src, &dest) {
             warnings.push(format!("Copy failed: {e}"));
