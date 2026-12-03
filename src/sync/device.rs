@@ -87,9 +87,28 @@ pub(crate) fn open_export(dest_dir: &Path) -> Result<(Export, Vec<Track>), SyncE
             let options = CreateOptions {
                 created_date: &today(),
             };
-            Ok((Export::create(dest_dir, &options)?, Vec::new()))
+            let mut export = Export::create(dest_dir, &options)?;
+            if e.status() == Status::DatabaseNotFound {
+                keep_settings(dest_dir, &mut export);
+            }
+            Ok((export, Vec::new()))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// A device that was only ever plugged into players has the settings they saved on it and no
+/// database. A new export starts from the defaults, and saving it would put those over what the
+/// user set up on the players.
+fn keep_settings(dest_dir: &Path, export: &mut Export) {
+    let Ok(mut on_device) = Export::open(dest_dir) else {
+        return;
+    };
+    for def in super::settings::SETTINGS {
+        if let Ok(Some(value)) = on_device.setting(def.id) {
+            // A value the export refuses is not worth failing a push for.
+            let _ = export.set_setting(def.id, value);
+        }
     }
 }
 
@@ -956,6 +975,20 @@ mod tests {
             device.tracks()[0].artwork_device_path,
             rekordlib::artwork_spec(1).unwrap().thumbnail_path
         );
+    }
+
+    #[test]
+    fn settings_saved_by_a_player_survive_the_first_push() {
+        let device = Usb::new();
+        // What a player leaves: settings, and no database.
+        std::fs::create_dir_all(device.0.join("PIONEER")).unwrap();
+        let jog_mode = rekordlib::sys::RL_SETTING_MY_JOG_MODE;
+        let cdj = rekordlib::sys::RL_JOG_MODE_CDJ;
+        crate::sync::settings::write_settings(&device.0, &[(jog_mode, cdj)]).unwrap();
+
+        assert_eq!(device.reconcile(&[], QUIET), Vec::<String>::new());
+        let mut export = Export::open(&device.0).unwrap();
+        assert_eq!(export.setting(jog_mode).unwrap(), Some(cdj));
     }
 
     #[test]

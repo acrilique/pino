@@ -69,6 +69,10 @@ pub struct DeviceSettings {
 /// can be chosen before the first push instead of only after it. Starting one writes nothing
 /// until it is saved, so reading stays harmless. Not `device::open_export`, which loads every
 /// track.
+///
+/// A device with a `PIONEER` directory and no database is opened as it is, not started anew:
+/// the settings its players saved are in that directory, and a new export would show (and then
+/// save) the defaults in their place.
 fn open(dest_dir: &Path) -> Result<(Export, bool), SyncError> {
     match Export::open(dest_dir) {
         Ok(export) => Ok((export, false)),
