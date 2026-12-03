@@ -23,7 +23,6 @@ pub use remove::remove_from_device;
 use crate::format::SupportedFormat;
 use crate::library::Library;
 use crate::paths;
-use device::Device;
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -110,7 +109,7 @@ pub struct SyncStatus {
 /// Check sync status for a destination: how many tracks to push and pull.
 pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, SyncError> {
     let local_tracks = lib.all_tracks()?;
-    let Some(mut device) = Device::open(dest_dir)? else {
+    let Some(device_ids) = device::track_ids(dest_dir, &local_tracks)? else {
         return Ok(SyncStatus {
             to_push: local_tracks.len(),
             to_pull: 0,
@@ -118,10 +117,8 @@ pub fn check_sync_status(lib: &Library, dest_dir: &Path) -> Result<SyncStatus, S
             known_device: false,
         });
     };
-    device.adopt_local_ids(&local_tracks);
-
     let local_ids: HashSet<&str> = local_tracks.iter().map(|t| t.id.as_str()).collect();
-    let device_ids = device.track_ids();
+    let device_ids: HashSet<&str> = device_ids.iter().map(String::as_str).collect();
     let removed_ids = lib.removed_track_ids();
     let device_only = || device_ids.difference(&local_ids);
     let removed = device_only()

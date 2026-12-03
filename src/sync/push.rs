@@ -506,6 +506,17 @@ mod tests {
     }
 
     #[test]
+    fn the_status_of_a_device_in_step_needs_no_export() {
+        let fx = Fixture::new();
+        fx.push();
+        // An export that no longer parses: reading it would fail.
+        let database = fx.usb.join("PIONEER/rekordbox/export.pdb");
+        assert!(database.is_file());
+        std::fs::write(database, b"not a database").unwrap();
+        assert_eq!(fx.status(&fx.lib), (0, 0, true));
+    }
+
+    #[test]
     fn another_library_pulls_what_was_pushed() {
         let fx = Fixture::new();
         let edited = fx.lib.all_tracks().unwrap().remove(0);

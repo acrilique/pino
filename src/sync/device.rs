@@ -564,6 +564,32 @@ impl<'a> Device<'a> {
     }
 }
 
+/// The ids of pino's tracks on the device as [`Device::adopt_local_ids`] would leave them, or
+/// `None` if pino never pushed to it.
+///
+/// The export is opened only if the device has a track whose id the library does not know.
+/// Parsing it is what takes time on a slow drive, this runs every time the sync dialog looks at
+/// a device, and it mostly looks at one this library is in step with.
+pub(super) fn track_ids(
+    dest_dir: &Path,
+    local_tracks: &[TrackView],
+) -> Result<Option<HashSet<String>>, SyncError> {
+    let Some(mut manifest) = Manifest::load(dest_dir) else {
+        return Ok(None);
+    };
+    let local_ids: HashSet<&str> = local_tracks.iter().map(|t| t.id.as_str()).collect();
+    if !manifest
+        .tracks
+        .values()
+        .all(|id| local_ids.contains(id.as_str()))
+    {
+        let mut device = Device::with_manifest(dest_dir, manifest)?;
+        device.adopt_local_ids(local_tracks);
+        manifest = device.manifest;
+    }
+    Ok(Some(manifest.tracks.into_values().collect()))
+}
+
 fn by_path(tracks: &[Track]) -> HashMap<&str, &Track> {
     tracks
         .iter()
