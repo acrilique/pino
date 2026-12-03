@@ -395,7 +395,7 @@ impl TrackTable {
                 .find(|track| &track.id == id)
                 .and_then(|track| track.files.first());
             if let Some(file) = file {
-                let _ = open::that(&file.file_path);
+                let _ = open::that_detached(&file.file_path);
             }
         }
     }
