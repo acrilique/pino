@@ -365,11 +365,7 @@ impl<'a> Device<'a> {
                 local_by_key.entry(key).or_default().push(local);
             }
         }
-        let existing_by_path: HashMap<&str, &Track> = self
-            .existing
-            .iter()
-            .map(|track| (track.file_path.as_str(), track))
-            .collect();
+        let existing_by_path = by_path(&self.existing);
         let mut on_device: HashSet<String> = self.manifest.tracks.values().cloned().collect();
 
         for (path, id) in &mut self.manifest.tracks {
@@ -395,11 +391,7 @@ impl<'a> Device<'a> {
         local_ids: &HashSet<&str>,
     ) -> Result<Vec<DeviceTrack>, SyncError> {
         let tags = TagIndex::load(&mut self.export)?;
-        let existing_by_path: HashMap<&str, &Track> = self
-            .existing
-            .iter()
-            .map(|track| (track.file_path.as_str(), track))
-            .collect();
+        let existing_by_path = by_path(&self.existing);
 
         let mut missing = Vec::new();
         for (path, id) in &self.manifest.tracks {
@@ -473,11 +465,7 @@ impl<'a> Device<'a> {
         warnings: &SyncWarnings,
     ) -> Result<u32, SyncError> {
         let dest_dir = self.dest_dir;
-        let existing_by_path: HashMap<&str, &Track> = self
-            .existing
-            .iter()
-            .map(|track| (track.file_path.as_str(), track))
-            .collect();
+        let existing_by_path = by_path(&self.existing);
         let local_by_id: HashMap<&str, &TrackView> =
             local_tracks.iter().map(|t| (t.id.as_str(), t)).collect();
 
@@ -574,6 +562,13 @@ impl<'a> Device<'a> {
         self.manifest.save(dest_dir)?;
         Ok(updated)
     }
+}
+
+fn by_path(tracks: &[Track]) -> HashMap<&str, &Track> {
+    tracks
+        .iter()
+        .map(|track| (track.file_path.as_str(), track))
+        .collect()
 }
 
 fn view_of(track: &Track, id: &str, tags: Vec<String>) -> TrackView {
