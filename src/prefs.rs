@@ -27,8 +27,10 @@ struct Prefs {
     column_widths: BTreeMap<String, f32>,
     #[serde(rename = "destDir", default)]
     dest_dir: String,
+    /// `None` until the user first shows or hides a column, which is not the same as an empty
+    /// list: that one means every column is shown.
     #[serde(rename = "hiddenColumns", default)]
-    hidden_columns: Vec<String>,
+    hidden_columns: Option<Vec<String>>,
     #[serde(rename = "columnOrder", default)]
     column_order: Vec<String>,
 }
@@ -344,22 +346,21 @@ impl Column {
 }
 
 pub fn load_hidden_columns() -> HashSet<Column> {
-    let prefs = Prefs::load();
-    if prefs.hidden_columns.is_empty() {
-        // First launch / no explicit config: hide new columns by default.
-        Column::HIDDEN_BY_DEFAULT.iter().copied().collect()
-    } else {
-        prefs
-            .hidden_columns
-            .iter()
-            .filter_map(|s| Column::from_str(s))
-            .collect()
+    Prefs::load().hidden_columns()
+}
+
+impl Prefs {
+    fn hidden_columns(&self) -> HashSet<Column> {
+        match &self.hidden_columns {
+            None => Column::HIDDEN_BY_DEFAULT.iter().copied().collect(),
+            Some(hidden) => hidden.iter().filter_map(|s| Column::from_str(s)).collect(),
+        }
     }
 }
 
 pub fn save_hidden_columns(hidden: &HashSet<Column>) {
     let mut prefs = Prefs::load();
-    prefs.hidden_columns = hidden.iter().map(|c| c.as_str().to_string()).collect();
+    prefs.hidden_columns = Some(hidden.iter().map(|c| c.as_str().to_string()).collect());
     prefs.save();
 }
 
@@ -451,6 +452,17 @@ mod tests {
             assert_eq!(Column::from_str(col.as_str()), Some(col));
         }
         assert!(Column::from_str("nope").is_none());
+    }
+
+    #[test]
+    fn showing_every_column_is_not_taken_for_no_choice() {
+        let hidden = |text: &str| toml::from_str::<Prefs>(text).unwrap().hidden_columns();
+        assert_eq!(hidden("").len(), Column::HIDDEN_BY_DEFAULT.len());
+        assert!(hidden("hiddenColumns = []").is_empty());
+        assert_eq!(
+            hidden(r#"hiddenColumns = ["album"]"#),
+            HashSet::from([Column::Album])
+        );
     }
 
     #[test]
