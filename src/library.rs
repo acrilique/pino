@@ -536,6 +536,9 @@ impl Library {
             .collect())
     }
 
+    /// No release up to 0.2.3 gave tracks an id, so a library made with any of them arrives here
+    /// without one, and a track without an id is found by no edit or removal. This has to stay
+    /// for as long as such a library may still be opened for the first time.
     fn backfill_track_ids(&self) -> Result<()> {
         let mut entities = self.all_entities("search tracks for ID backfill")?;
         entities.retain(|entity| bridge::track_id_from_track(&entity.body.track).is_none());
