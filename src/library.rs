@@ -66,6 +66,10 @@ pub struct Library {
     env: Environment,
     collection_uid: CollectionUid,
     removed: RemovedTracks,
+    /// Held while an edit reads a track, changes it and writes it back. The UI sends each edit
+    /// from a thread of its own, and one that read the track before another's write would put
+    /// the older values back over it.
+    edit_lock: Mutex<()>,
 }
 
 /// The ids of the tracks the user took out of the library, kept in `removed.txt` beside the
@@ -145,6 +149,7 @@ impl Library {
             env,
             collection_uid,
             removed: RemovedTracks::load(db_dir),
+            edit_lock: Mutex::new(()),
         };
 
         lib.backfill_track_ids()?;
@@ -246,6 +251,7 @@ impl Library {
     /// Loads all entities for that logical track, applies the edit, validates,
     /// and replaces them in the database.
     pub fn update_track(&self, track_id: &str, field: &TrackField) -> Result<()> {
+        let _editing = self.edit_lock.lock().unwrap();
         let mut entities = self.entities_of_track(track_id, "search tracks for update")?;
         if entities.is_empty() {
             return Err(anyhow!("track not found: {track_id}"));
@@ -918,6 +924,33 @@ pub(crate) mod db_tests {
         let title = |id: &String| tracks.iter().find(|t| &t.id == id).unwrap().title.clone();
         assert_eq!(title(edited), "Edited");
         assert_ne!(title(other), "Edited");
+    }
+
+    #[test]
+    fn edits_from_several_threads_all_land() {
+        let fx = Fixture::new();
+        let id = &fx.ids[0];
+        let fields = [
+            TrackField::Title("Title".to_owned()),
+            TrackField::Artist("Artist".to_owned()),
+            TrackField::Album("Album".to_owned()),
+            TrackField::Genre("Genre".to_owned()),
+            TrackField::Rating(3),
+            TrackField::Year(1999),
+        ];
+        std::thread::scope(|scope| {
+            for field in &fields {
+                scope.spawn(|| fx.lib.update_track(id, field).unwrap());
+            }
+        });
+
+        let tracks = fx.lib.all_tracks().unwrap();
+        let track = tracks.iter().find(|t| &t.id == id).unwrap();
+        assert_eq!(
+            (&*track.title, &*track.artist, &*track.album, &*track.genre),
+            ("Title", "Artist", "Album", "Genre")
+        );
+        assert_eq!((track.rating, track.year), (3, 1999));
     }
 
     #[test]
