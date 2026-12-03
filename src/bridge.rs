@@ -15,7 +15,6 @@
 use std::path::Path;
 
 use aoide::{
-    media::artwork::Artwork,
     media::content::ContentMetadata,
     music::key::{KeyCode, KeySignature},
     music::tempo::TempoBpm,
@@ -64,7 +63,6 @@ pub struct TrackView {
     pub disc_number: u16,
     pub rating: u8,
     pub color: u8,
-    pub artwork_path: String,
     pub added_at: String,
     pub tags: Vec<String>,
     pub files: Vec<TrackFileView>,
@@ -152,10 +150,6 @@ pub fn flatten(entity: &Entity) -> TrackView {
         color: match track.color {
             Some(Color::Index(i)) => i.clamp(0, 8) as u8,
             _ => 0,
-        },
-        artwork_path: match &source.artwork {
-            Some(Artwork::Linked(linked)) => linked.uri.clone(),
-            _ => String::new(),
         },
         added_at,
         tags: plain_tags(track),
