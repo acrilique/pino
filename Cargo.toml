@@ -9,7 +9,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1"
 aoide = { git = "https://gitlab.com/uklotzde/aoide-rs", rev = "2d79c527c0b6eb7fdedec98c6d0fb6b2dc5698eb", features = ["desktop-app", "backend-embedded", "sqlite-bundled", "media-file", "tokio"] }
-rekordlib = { git = "https://github.com/acrilique/rekordlib", rev = "c939f1611dd4b4101a6f28c8245b8c09bed19d18" }
+rekordlib = { git = "https://github.com/acrilique/rekordlib", rev = "d6826de2229583234d8174e53709ca5de53faf1d" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 unicode-normalization = "0.1"
 chrono = "0.4.44"

@@ -738,9 +738,9 @@ dependencies = [
 
 [[package]]
 name = "async-task"
-version = "4.7.1"
+version = "4.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b75356056920673b02621b35afd0f7dda9306d03c79a30f5c56c44cf256e3de"
+checksum = "ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736"
 
 [[package]]
 name = "async-trait"
@@ -6782,7 +6782,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "rekordlib"
 version = "0.1.0"
-source = "git+https://github.com/acrilique/rekordlib?rev=c939f1611dd4b4101a6f28c8245b8c09bed19d18#c939f1611dd4b4101a6f28c8245b8c09bed19d18"
+source = "git+https://github.com/acrilique/rekordlib?rev=d6826de2229583234d8174e53709ca5de53faf1d#d6826de2229583234d8174e53709ca5de53faf1d"
 dependencies = [
  "rekordlib-sys",
 ]
@@ -6790,7 +6790,7 @@ dependencies = [
 [[package]]
 name = "rekordlib-sys"
 version = "0.1.0"
-source = "git+https://github.com/acrilique/rekordlib?rev=c939f1611dd4b4101a6f28c8245b8c09bed19d18#c939f1611dd4b4101a6f28c8245b8c09bed19d18"
+source = "git+https://github.com/acrilique/rekordlib?rev=d6826de2229583234d8174e53709ca5de53faf1d#d6826de2229583234d8174e53709ca5de53faf1d"
 
 [[package]]
 name = "renderdoc-sys"
