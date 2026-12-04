@@ -95,7 +95,7 @@ jobs:
               run: rustc -vV
 
             - name: Install cargo-binstall
-              uses: cargo-bins/cargo-binstall@0b24824336e2b3800b0f89d9e08b2c08bfa3dcdd
+              uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536
 
             - name: Install cargo-packager
               run: cargo binstall cargo-packager --no-confirm
