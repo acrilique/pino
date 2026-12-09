@@ -1,6 +1,6 @@
 [package]
 name = "pino"
-version = "0.2.3"
+version = "0.3.0"
 authors = ["Lluc Simó Margalef <lluc.simo@protonmail.com>"]
 description = "Experimental app to export audio files generating a Pioneer-compatible USB drive"
 license = "AGPL-3.0-or-later"
