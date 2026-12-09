@@ -1,0 +1,47 @@
+---
+name: Set up the build
+description: What every job that compiles the app needs, after the checkout.
+
+inputs:
+    cache:
+        description: Whether to reuse what earlier runs built and fetched.
+        default: 'true'
+
+runs:
+    using: composite
+    steps:
+        # ffmpeg lets the tests that convert and analyse audio run instead of skipping themselves.
+        - name: Install Linux dependencies
+          if: runner.os == 'Linux'
+          shell: bash
+          run: |
+              sudo apt-get update
+              sudo apt-get install -y build-essential lld libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev ffmpeg
+
+        - name: Install Rust toolchain
+          shell: bash
+          run: |
+              rustup toolchain install
+              rustc -vV
+
+        # rekordlib is built from source by its build script. What Zig builds ends up in
+        # target, which has a cache of its own.
+        - name: Install Zig
+          uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29  # v2.2.1
+          with:
+              version: 0.17.0
+              use-cache: false
+
+        # With debug information the caches of the jobs do not fit in what a repository may keep.
+        - name: Keep the build small
+          shell: bash
+          run: |
+              echo "CARGO_PROFILE_DEV_DEBUG=0" >> "${GITHUB_ENV}"
+              echo "CARGO_INCREMENTAL=0" >> "${GITHUB_ENV}"
+
+        # Pull requests can only read main's caches.
+        - name: Cache dependencies
+          if: inputs.cache == 'true'
+          uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+          with:
+              save-if: ${{ github.ref == 'refs/heads/main' }}
