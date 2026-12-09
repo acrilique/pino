@@ -6,6 +6,9 @@ updates:
       directory: /
       schedule:
           interval: weekly
+      groups:
+          cargo:
+              patterns: ['*']
     # Check for updated Rust toolchain
     - package-ecosystem: rust-toolchain
       directory: /
@@ -13,6 +16,11 @@ updates:
           interval: weekly
     # Check for updated GitHub Actions
     - package-ecosystem: github-actions
-      directory: /
+      directories:
+          - /
+          - /.github/actions/setup
       schedule:
           interval: weekly
+      groups:
+          actions:
+              patterns: ['*']
