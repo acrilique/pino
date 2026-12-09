@@ -49,6 +49,13 @@ impl Prefs {
 }
 
 fn pref_path() -> PathBuf {
+    // The tests of a run share a data directory, and each has a thread of its own: one
+    // must not start from what another saved.
+    if cfg!(test) {
+        let thread = format!("{:?}", std::thread::current().id());
+        let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+        return paths::data_dir().join(format!("{thread}-{PREFS_FILE}"));
+    }
     paths::data_dir().join(PREFS_FILE)
 }
 
