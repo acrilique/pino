@@ -13,7 +13,7 @@ rekordlib = { git = "https://github.com/acrilique/rekordlib", rev = "d6826de2229
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 unicode-normalization = "0.1"
 chrono = "0.4.44"
-gpui-kit = "0.12.0"
+gpui-kit = "0.13.0"
 tokio = { version = "1", features = ["rt"] }
 dirs = "7"
 serde = { version = "1", features = ["derive"] }
@@ -21,7 +21,7 @@ toml = "1.1.2"
 open = "5"
 uuid = { version = "1", features = ["v4"] }
 rayon = "1"
-lofty = "0.25.5"
+lofty = "0.26.0"
 
 # Installers are built with `cargo packager --release` (deb, msi, dmg) and `cargo generate-rpm`.
 [package.metadata.packager]
@@ -43,7 +43,7 @@ assets = [
 ]
 
 [dev-dependencies]
-gpui-kit = { version = "0.12.0", features = ["test-support"] }
+gpui-kit = { version = "0.13.0", features = ["test-support"] }
 
 [lints.clippy]
 all = "warn"
