@@ -9,6 +9,20 @@
 
 use crate::format::SupportedFormat;
 use std::path::Path;
+use std::process::Command;
+
+fn ffmpeg_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("ffmpeg");
+    // Without a console of its own, the app would get one opened for every ffmpeg run.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Convert `src` to `target`, keeping the embedded cover art where the target can hold it.
 pub fn convert(src: &Path, dest: &Path, target: SupportedFormat) -> std::io::Result<()> {
@@ -25,7 +39,7 @@ pub fn convert(src: &Path, dest: &Path, target: SupportedFormat) -> std::io::Res
 }
 
 fn run(src: &Path, dest: &Path, target: SupportedFormat, keep_cover: bool) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new("ffmpeg");
+    let mut cmd = ffmpeg_command();
     cmd.args(["-i"]).arg(src).args(["-y", "-loglevel", "error"]);
     if keep_cover {
         cmd.args(["-map", "0:a", "-map", "0:v?", "-c:v", "copy"])
@@ -65,7 +79,7 @@ pub fn decode_pcm(src: &Path) -> std::io::Result<Vec<f32>> {
     use std::io::Read;
     use std::process::Stdio;
 
-    let mut child = std::process::Command::new("ffmpeg")
+    let mut child = ffmpeg_command()
         .args(["-v", "error", "-i"])
         .arg(src)
         .args(["-vn", "-f", "f32le", "-ac", "2", "-ar"])
@@ -109,7 +123,7 @@ pub fn decode_pcm(src: &Path) -> std::io::Result<Vec<f32>> {
 }
 
 pub fn check_available() -> bool {
-    std::process::Command::new("ffmpeg")
+    ffmpeg_command()
         .arg("-version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
